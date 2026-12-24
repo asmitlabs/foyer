@@ -495,7 +495,7 @@ impl Player {
             let rect = ui.max_rect();
             self.add_callback(ui, rect);
 
-            let bg = ui.interact(rect, ui.id().with("foyer-video"), egui::Sense::click());
+            let bg = ui.interact(rect, egui::Id::new("foyer-video"), egui::Sense::click());
             if bg.double_clicked() {
                 self.set_fullscreen(&ctx, !self.fullscreen);
             } else if bg.clicked() {

@@ -647,8 +647,10 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "eframe",
+ "flate2",
  "image",
  "keyring",
+ "libloading",
  "rand",
  "serde",
  "serde_json",
