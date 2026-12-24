@@ -1,0 +1,45 @@
+name: Release Foyer
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      FOYER_GOOGLE_CLIENT_ID: ${{ secrets.FOYER_GOOGLE_CLIENT_ID }}
+      FOYER_GOOGLE_CLIENT_SECRET: ${{ secrets.FOYER_GOOGLE_CLIENT_SECRET }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/foyer.exe dist/foyer.exe
+          (Get-FileHash dist/foyer.exe -Algorithm SHA256).Hash.ToLower() + "  foyer.exe" | Set-Content dist/foyer.exe.sha256
+          Copy-Item Cargo.lock dist/Cargo.lock
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: foyer
+          path: dist/*
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" dist/foyer.exe dist/foyer.exe.sha256 `
+            --title "Foyer ${{ github.ref_name }}" `
+            --notes "Windows x64 build of Foyer by Asmit Labs. Needs a video player such as mpv. See the README."
