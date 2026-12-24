@@ -149,6 +149,40 @@ pub fn shared_folders(token: &str) -> Result<Vec<Item>, String> {
     list(token, &format!("sharedWithMe = true and mimeType = '{}' and trashed = false", FOLDER))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_a_listing_and_resolves_shortcuts() {
+        let j = r#"{"files":[
+            {"id":"1","name":"A.mkv","mimeType":"video/x-matroska","size":"123","owners":[{"displayName":"Sam","me":false}]},
+            {"id":"2","name":"Link","mimeType":"application/vnd.google-apps.shortcut","shortcutDetails":{"targetId":"9","targetMimeType":"application/vnd.google-apps.folder"}},
+            {"id":"3","name":"notes.txt","mimeType":"text/plain"}
+        ]}"#;
+        let p: Page = serde_json::from_str(j).unwrap();
+        let items: Vec<Item> = p.files.into_iter().map(Item::from).collect();
+        assert!(items[0].is_video());
+        assert_eq!(items[0].size, 123);
+        assert_eq!(items[0].shared_by, "Sam");
+        assert!(items[1].is_dir());
+        assert_eq!(items[1].id, "9");
+        assert!(!items[2].is_video());
+        assert_eq!(items[2].size, -1);
+    }
+
+    #[test]
+    fn video_is_detected_by_extension_when_the_type_is_generic() {
+        let it = Item { name: "Film.MKV".into(), mime: "application/octet-stream".into(), ..Default::default() };
+        assert!(it.is_video());
+    }
+
+    #[test]
+    fn query_values_are_escaped() {
+        assert_eq!(esc("it's"), "it\\'s");
+    }
+}
+
 /// The home screen: chosen libraries, suggestions (when none chosen), folders shared with you, and My Drive.
 pub fn home(token: &str, libraries: &[(String, String)]) -> Result<Vec<Item>, String> {
     let mut out = Vec::new();

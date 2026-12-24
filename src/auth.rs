@@ -264,6 +264,44 @@ impl GoogleAuth {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_encoding_round_trips() {
+        let s = "Movies & TV Shows (2020)/Amélie.mkv";
+        assert_eq!(pct_decode(&pct_encode(s)), s);
+    }
+
+    #[test]
+    fn percent_decoding_handles_plus_and_broken_escapes() {
+        assert_eq!(pct_decode("a+b%2"), "a b%2");
+        assert_eq!(pct_decode("%41%42"), "AB");
+    }
+
+    #[test]
+    fn random_tokens_are_url_safe_and_distinct() {
+        let (a, b) = (random_token(48), random_token(48));
+        assert_eq!(a.len(), 64);
+        assert_ne!(a, b);
+        assert!(a.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'));
+    }
+
+    #[test]
+    fn reads_email_from_an_id_token() {
+        let payload = B64.encode(br#"{"email":"someone@example.com"}"#);
+        let jwt = format!("x.{}.y", payload);
+        assert_eq!(claims(&jwt)["email"], "someone@example.com");
+        assert!(claims("garbage").is_null());
+    }
+
+    #[test]
+    fn html_pages_escape_text() {
+        assert!(!page("<b>", "\"&").contains("<b>"));
+    }
+}
+
 pub fn secret_get(key: &str) -> Option<String> {
     keyring::Entry::new("foyer", key).ok()?.get_password().ok()
 }

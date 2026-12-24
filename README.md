@@ -33,6 +33,12 @@ Use Google Drive's own **Share** button on a folder and add a friend's Google ac
 
 `cargo build --release` on Windows. Sign-in needs a Google OAuth client for desktop apps, passed at build time as `FOYER_GOOGLE_CLIENT_ID` and `FOYER_GOOGLE_CLIENT_SECRET`. A desktop client secret is not confidential, but it is kept out of the source and injected by the release workflow.
 
+## Project automation
+
+- **CI** (`ci.yml`): unit tests and a release build on every push and pull request.
+- **Release** (`release.yml`): push a tag like `v0.2.0` and GitHub Actions tests, builds and publishes `foyer.exe` with a checksum. The website's download button always points at the latest release.
+- **Website** (`site.yml`): every change to `docs/` is published to Cloudflare Pages at https://foyer.asmitlabs.com. It needs the repository secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
+
 ## Credits
 
 Interface font: Space Grotesk, SIL Open Font License 1.1 (`assets/OFL-SpaceGrotesk.txt`). Licensed under MIT, see `LICENSE`.

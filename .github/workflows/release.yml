@@ -1,4 +1,8 @@
-name: Release Foyer
+name: Release
+
+# Push a tag such as v0.1.0 to test, build and publish a release.
+# The download button on https://foyer.asmitlabs.com points at the latest release,
+# so the website needs no change when a new version is published.
 
 on:
   push:
@@ -17,6 +21,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Unit tests
+        run: cargo test --locked
+
       - name: Build release binary
         run: cargo build --release --locked
 
@@ -26,7 +33,6 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/foyer.exe dist/foyer.exe
           (Get-FileHash dist/foyer.exe -Algorithm SHA256).Hash.ToLower() + "  foyer.exe" | Set-Content dist/foyer.exe.sha256
-          Copy-Item Cargo.lock dist/Cargo.lock
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
@@ -42,4 +48,5 @@ jobs:
         run: |
           gh release create "${{ github.ref_name }}" dist/foyer.exe dist/foyer.exe.sha256 `
             --title "Foyer ${{ github.ref_name }}" `
-            --notes "Windows x64 build of Foyer by Asmit Labs. Needs a video player such as mpv. See the README."
+            --generate-notes `
+            --notes "Windows x64 build of Foyer by Asmit Labs. Needs a video player such as mpv. Website: https://foyer.asmitlabs.com"
