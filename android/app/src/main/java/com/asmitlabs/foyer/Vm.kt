@@ -128,7 +128,7 @@ class Vm(app: Application) : AndroidViewModel(app) {
         if (path.isEmpty()) load()
     }
 
-    fun setPosters(on: Boolean) {
+    fun showPosters(on: Boolean) {
         posters = on
         prefs.edit().putBoolean("posters", on).apply()
     }

@@ -233,7 +233,7 @@ private fun Menu(vm: Vm) {
             if (vm.hasTmdb) {
                 DropdownMenuItem(
                     text = { Text(if (vm.posters) "Turn posters off" else "Turn posters on") },
-                    onClick = { vm.setPosters(!vm.posters); open = false },
+                    onClick = { vm.showPosters(!vm.posters); open = false },
                 )
             }
             DropdownMenuItem(text = { Text("Sign out") }, onClick = { open = false; vm.signOut() })
