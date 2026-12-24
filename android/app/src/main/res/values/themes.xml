@@ -5,4 +5,9 @@
         <item name="android:statusBarColor">#15171D</item>
         <item name="android:navigationBarColor">#15171D</item>
     </style>
+    <style name="Theme.Foyer.Player" parent="Theme.Foyer">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+    </style>
 </resources>

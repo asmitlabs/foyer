@@ -119,7 +119,7 @@ fun SignInScreen(vm: Vm, onSignIn: () -> Unit) {
         Text("by Asmit Labs", color = Muted, fontSize = 15.sp)
         Spacer(Modifier.height(26.dp))
         Text(
-            "Your Google Drive movies and TV shows, played in full quality in the video player you prefer.",
+            "Your Google Drive movies and TV shows, played in full quality, right inside Foyer.",
             color = Paper, fontSize = 15.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
         )
         Spacer(Modifier.height(26.dp))
@@ -236,6 +236,10 @@ private fun Menu(vm: Vm) {
                     onClick = { vm.showPosters(!vm.posters); open = false },
                 )
             }
+            DropdownMenuItem(
+                text = { Text(if (vm.builtIn) "Open videos in another app" else "Use Foyer's built-in player") },
+                onClick = { vm.useBuiltIn(!vm.builtIn); open = false },
+            )
             DropdownMenuItem(text = { Text("Sign out") }, onClick = { open = false; vm.signOut() })
         }
     }
@@ -254,7 +258,11 @@ private fun ItemMenu(vm: Vm, it: Item, expanded: Boolean, onDismiss: () -> Unit)
                 }
             }
         } else if (it.isVideo) {
-            DropdownMenuItem(text = { Text("Play") }, onClick = { onDismiss(); vm.play(it) })
+            DropdownMenuItem(text = { Text(if (vm.builtIn) "Play" else "Play in another app") }, onClick = { onDismiss(); vm.play(it) })
+            DropdownMenuItem(
+                text = { Text(if (vm.builtIn) "Play in another app" else "Play in Foyer") },
+                onClick = { onDismiss(); if (vm.builtIn) vm.playExternal(it) else vm.playBuiltIn(it) },
+            )
         }
     }
 }

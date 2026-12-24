@@ -2,7 +2,6 @@ package com.asmitlabs.foyer
 
 import android.app.Application
 import android.content.Intent
-import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -34,6 +33,7 @@ class Vm(app: Application) : AndroidViewModel(app) {
     var filter by mutableStateOf("")
     var libraries by mutableStateOf(loadLibraries())
     var posters by mutableStateOf(prefs.getBoolean("posters", true))
+    var builtIn by mutableStateOf(prefs.getBoolean("builtin", true))
 
     val metas = mutableStateMapOf<String, Meta>()
     private val asked = HashSet<String>()
@@ -160,18 +160,30 @@ class Vm(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Plays with the player the user chose: Foyer's own by default, or another app. */
     fun play(item: Item) {
+        if (builtIn) playBuiltIn(item) else playExternal(item)
+    }
+
+    fun playBuiltIn(item: Item) {
         val ctx = getApplication<Application>()
-        val url = ProxyHost.urlFor(ctx, item)
-        val intent = Intent(Intent.ACTION_VIEW)
-            .setDataAndType(Uri.parse(url), "video/*")
-            .putExtra("title", item.name)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         try {
-            ctx.startActivity(intent)
+            ctx.startActivity(PlayerActivity.intent(ctx, item).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             note = "Opening ${item.name}"
         } catch (e: Exception) {
-            note = "No video player found. Install VLC, mpv or MX Player and try again."
+            playExternal(item)
         }
+    }
+
+    fun playExternal(item: Item) {
+        val ctx = getApplication<Application>()
+        val url = ProxyHost.urlFor(ctx, item)
+        note = if (Handoff.open(ctx, url, item.name)) "Opening ${item.name}"
+        else "No video player found. Install VLC, mpv or MX Player and try again."
+    }
+
+    fun useBuiltIn(on: Boolean) {
+        builtIn = on
+        prefs.edit().putBoolean("builtin", on).apply()
     }
 }

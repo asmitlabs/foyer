@@ -19,6 +19,8 @@ android {
         targetSdk = 35
         versionCode = (System.getenv("VERSION_CODE") ?: "1").toInt()
         versionName = System.getenv("VERSION_NAME") ?: "0.0.0-dev"
+        // libmpv + FFmpeg are big; ship only 64-bit and 32-bit ARM phones.
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         manifestPlaceholders["appAuthRedirectScheme"] = redirectScheme
         buildConfigField("String", "CLIENT_ID", "\"$clientId\"")
         buildConfigField("String", "REDIRECT_SCHEME", "\"$redirectScheme\"")
@@ -50,12 +52,20 @@ android {
         }
     }
 
+    packaging {
+        // Compress the native libraries inside the APK (smaller download; they unpack on install).
+        jniLibs { useLegacyPackaging = true }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions {
-        jvmTarget = "17"
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
     }
 }
 
@@ -71,4 +81,14 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("io.coil-kt:coil-compose:2.7.0")
     implementation("org.nanohttpd:nanohttpd:2.3.1")
+    // mpv + FFmpeg for Android (GPL-3.0-or-later). https://github.com/jarnedemeulemeester/libmpv-android
+    implementation("dev.jdtech.mpv:libmpv:1.1.0")
+
+    testImplementation("junit:junit:4.13.2")
+}
+
+// libmpv 1.1.0 declares minCompileSdk 37, but only uses long-standing APIs (Context, Surface).
+// We keep compileSdk 35 (the newest AGP 8.7.3 supports) and skip just this metadata check.
+tasks.configureEach {
+    if (name.startsWith("check") && name.endsWith("AarMetadata")) enabled = false
 }

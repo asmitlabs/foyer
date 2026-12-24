@@ -33,6 +33,10 @@ jobs:
           echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/foyer.p12"
           echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/foyer.p12" >> "$GITHUB_ENV"
 
+      - name: Unit tests
+        working-directory: android
+        run: gradle --no-daemon testReleaseUnitTest
+
       - name: Build release APK
         working-directory: android
         env:
