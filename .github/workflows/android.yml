@@ -1,0 +1,51 @@
+name: Android
+
+on:
+  push:
+    branches: [main]
+    paths: ["android/**", ".github/workflows/android.yml"]
+  pull_request:
+    paths: ["android/**", ".github/workflows/android.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Prepare signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/foyer.p12"
+          echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/foyer.p12" >> "$GITHUB_ENV"
+
+      - name: Build release APK
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          FOYER_ANDROID_CLIENT_ID: ${{ secrets.FOYER_ANDROID_CLIENT_ID }}
+          FOYER_TMDB_KEY: ${{ secrets.FOYER_TMDB_KEY }}
+          VERSION_NAME: ${{ github.ref_type == 'tag' && github.ref_name || '0.0.0-ci' }}
+        run: gradle --no-daemon assembleRelease
+
+      - name: Name the APK
+        run: cp android/app/build/outputs/apk/release/app-release.apk foyer.apk
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: foyer-apk
+          path: foyer.apk

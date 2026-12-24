@@ -1,0 +1,311 @@
+@file:OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class, androidx.compose.material3.ExperimentalMaterial3Api::class)
+
+package com.asmitlabs.foyer
+
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+
+val Ink = Color(0xFF15171D)
+val PanelC = Color(0xFF1C1F27)
+val Raised = Color(0xFF262A34)
+val Paper = Color(0xFFF4F1EA)
+val Amber = Color(0xFFF2A93B)
+val Muted = Color(0xFFA9ACB5)
+val Dim = Color(0xFF6B6F7A)
+val Warn = Color(0xFFE87A6A)
+
+private val Grotesk = FontFamily(Font(R.font.space_grotesk))
+
+@Composable
+fun FoyerTheme(content: @Composable () -> Unit) {
+    val base = MaterialTheme.typography
+    val typography = base.copy(
+        bodyLarge = base.bodyLarge.copy(fontFamily = Grotesk),
+        bodyMedium = base.bodyMedium.copy(fontFamily = Grotesk),
+        bodySmall = base.bodySmall.copy(fontFamily = Grotesk),
+        titleLarge = base.titleLarge.copy(fontFamily = Grotesk),
+        titleMedium = base.titleMedium.copy(fontFamily = Grotesk),
+        labelLarge = base.labelLarge.copy(fontFamily = Grotesk),
+        headlineMedium = base.headlineMedium.copy(fontFamily = Grotesk),
+    )
+    MaterialTheme(
+        colorScheme = darkColorScheme(
+            primary = Amber, onPrimary = Ink, background = Ink, onBackground = Paper,
+            surface = PanelC, onSurface = Paper, surfaceVariant = Raised, onSurfaceVariant = Muted,
+        ),
+        typography = typography,
+        content = content,
+    )
+}
+
+@Composable
+fun FoyerApp(vm: Vm, onSignIn: () -> Unit) {
+    FoyerTheme {
+        Surface(Modifier.fillMaxSize(), color = Ink) {
+            when (vm.stage) {
+                Stage.SignedOut -> SignInScreen(vm, onSignIn)
+                Stage.Ready -> LibraryScreen(vm)
+            }
+        }
+    }
+}
+
+@Composable
+fun SignInScreen(vm: Vm, onSignIn: () -> Unit) {
+    Column(
+        Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(28.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        androidx.compose.foundation.Image(
+            painter = androidx.compose.ui.res.painterResource(R.mipmap.ic_launcher),
+            contentDescription = null,
+            modifier = Modifier.size(96.dp).clip(RoundedCornerShape(22.dp)),
+        )
+        Spacer(Modifier.height(14.dp))
+        Text("Foyer", fontSize = 40.sp, fontWeight = FontWeight.Bold, fontFamily = Grotesk)
+        Text("by Asmit Labs", color = Muted, fontSize = 15.sp)
+        Spacer(Modifier.height(26.dp))
+        Text(
+            "Your Google Drive movies and TV shows, played in full quality in the video player you prefer.",
+            color = Paper, fontSize = 15.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+        )
+        Spacer(Modifier.height(26.dp))
+        if (vm.busy) {
+            CircularProgressIndicator(color = Amber)
+            Spacer(Modifier.height(8.dp))
+            Text("Finish signing in in your browser...", color = Muted, fontSize = 13.sp)
+        } else {
+            Button(
+                onClick = onSignIn,
+                colors = ButtonDefaults.buttonColors(containerColor = Amber, contentColor = Ink),
+                modifier = Modifier.fillMaxWidth().height(50.dp),
+            ) { Text("Sign in with Google", fontWeight = FontWeight.Bold, fontSize = 16.sp) }
+            Spacer(Modifier.height(10.dp))
+            Text("Foyer only reads your Drive. It never changes or uploads anything.", color = Dim, fontSize = 12.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+        }
+        if (vm.error.isNotEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            Text(vm.error, color = Warn, fontSize = 13.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+        }
+    }
+}
+
+@Composable
+fun LibraryScreen(vm: Vm) {
+    val ctx = LocalContext.current
+    BackHandler(enabled = vm.path.isNotEmpty()) { vm.up() }
+    val at_home = vm.path.isEmpty()
+    val rows = vm.items.filter { vm.filter.isBlank() || it.name.contains(vm.filter, ignoreCase = true) }
+    val videos = rows.filter { it.isVideo }
+    val episodeFolder = videos.isNotEmpty() && videos.count { MetaTools.guess(it.name, true).episode } * 2 >= videos.size
+    val inShow = vm.path.lastOrNull()?.let { MetaTools.isShowFolder(it.second) } ?: false
+    val generic = rows.count { it.isDir && MetaTools.isGeneric(it.name) }
+    val grid = vm.posters && vm.hasTmdb && !at_home && !episodeFolder && !inShow && generic * 2 < maxOf(rows.size, 1)
+    val shown = if (grid) rows.filter { it.isDir || it.isVideo } else rows
+
+    LaunchedEffect(rows, grid) {
+        if (grid) rows.filter { it.isDir || it.isVideo }.forEach { vm.want(it) }
+    }
+
+    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+        // Top bar
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (!at_home) {
+                TextButton(onClick = { vm.up() }) { Text("Back", color = Amber) }
+            }
+            Column(Modifier.weight(1f).padding(horizontal = 4.dp)) {
+                Text(
+                    if (at_home) "Foyer" else vm.path.last().second,
+                    fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                if (at_home && Auth.email.isNotEmpty()) Text(Auth.email, color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (vm.loading) CircularProgressIndicator(Modifier.size(20.dp), color = Amber, strokeWidth = 2.dp)
+            TextButton(onClick = { vm.load() }) { Text("Refresh", color = Muted) }
+            Menu(vm)
+        }
+
+        if (!at_home) {
+            OutlinedTextField(
+                value = vm.filter, onValueChange = { vm.filter = it }, singleLine = true,
+                placeholder = { Text("Filter...", color = Dim) },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+            )
+            Spacer(Modifier.height(6.dp))
+        }
+        if (vm.loadError.isNotEmpty()) Text(vm.loadError, color = Warn, modifier = Modifier.padding(12.dp), fontSize = 13.sp)
+
+        Box(Modifier.weight(1f)) {
+            if (grid) {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(118.dp),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    items(shown, key = { it.id }) { it -> Card(vm, it) }
+                }
+            } else {
+                LazyColumn(contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 4.dp)) {
+                    items(shown, key = { it.id }) { it -> ListRow(vm, it, at_home) }
+                }
+            }
+            if (shown.isEmpty() && !vm.loading && vm.loadError.isEmpty()) {
+                Text(
+                    if (at_home) "Nothing here yet. Long-press a folder and choose \"Use as a library\", or ask a friend to share a folder with your Google account." else "(empty)",
+                    color = Muted, modifier = Modifier.padding(20.dp), fontSize = 14.sp,
+                )
+            }
+        }
+
+        if (vm.note.isNotEmpty()) Text(vm.note, color = Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp))
+        if (vm.hasTmdb && vm.posters && grid) {
+            Text(
+                "This product uses the TMDB API but is not endorsed or certified by TMDB.",
+                color = Dim, fontSize = 10.sp,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp).combinedClickable(onClick = {
+                    ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.themoviedb.org")))
+                }),
+            )
+        }
+    }
+}
+
+@Composable
+private fun Menu(vm: Vm) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        TextButton(onClick = { open = true }) { Text("More", color = Muted) }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            if (vm.hasTmdb) {
+                DropdownMenuItem(
+                    text = { Text(if (vm.posters) "Turn posters off" else "Turn posters on") },
+                    onClick = { vm.setPosters(!vm.posters); open = false },
+                )
+            }
+            DropdownMenuItem(text = { Text("Sign out") }, onClick = { open = false; vm.signOut() })
+        }
+    }
+}
+
+@Composable
+private fun ItemMenu(vm: Vm, it: Item, expanded: Boolean, onDismiss: () -> Unit) {
+    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
+        if (it.isDir) {
+            DropdownMenuItem(text = { Text("Open") }, onClick = { onDismiss(); vm.open(it) })
+            if (it.id != "root") {
+                if (vm.libraries.any { l -> l.first == it.id }) {
+                    DropdownMenuItem(text = { Text("Remove from my libraries") }, onClick = { onDismiss(); vm.removeLibrary(it) })
+                } else {
+                    DropdownMenuItem(text = { Text("Use as a library") }, onClick = { onDismiss(); vm.addLibrary(it) })
+                }
+            }
+        } else if (it.isVideo) {
+            DropdownMenuItem(text = { Text("Play") }, onClick = { onDismiss(); vm.play(it) })
+        }
+    }
+}
+
+@Composable
+private fun Card(vm: Vm, it: Item) {
+    var menu by remember { mutableStateOf(false) }
+    val g = MetaTools.guess(it.name, !it.isDir)
+    val meta = vm.metas[MetaTools.key(g)]
+    val title = meta?.let { m -> if (m.year.isNotEmpty()) "${m.title} (${m.year})" else m.title } ?: g.title.ifEmpty { it.name }
+    Column(
+        Modifier.clip(RoundedCornerShape(10.dp)).background(Raised)
+            .combinedClickable(onClick = { if (it.isDir) vm.open(it) else vm.play(it) }, onLongClick = { menu = true }),
+    ) {
+        Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f), contentAlignment = Alignment.Center) {
+            if (meta != null && meta.poster.isNotEmpty()) {
+                AsyncImage(model = meta.poster, contentDescription = title, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            } else {
+                Text(if (it.isDir) "\uD83D\uDCC1" else "\u25B6", fontSize = 34.sp, color = Amber)
+            }
+        }
+        Text(title, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(8.dp))
+        ItemMenu(vm, it, menu) { menu = false }
+    }
+}
+
+@Composable
+private fun ListRow(vm: Vm, it: Item, atHome: Boolean) {
+    var menu by remember { mutableStateOf(false) }
+    Box {
+        androidx.compose.foundation.layout.Row(
+            Modifier.fillMaxWidth()
+                .combinedClickable(onClick = { if (it.isDir) vm.open(it) else if (it.isVideo) vm.play(it) }, onLongClick = { menu = true })
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(if (it.isDir) "\uD83D\uDCC1" else if (it.isVideo) "\u25B6" else "\u2022", color = if (it.isDir || it.isVideo) Amber else Dim, modifier = Modifier.padding(end = 12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(it.name, fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                val sub = if (atHome) it.section else if (it.isDir) "" else humanSize(it.size)
+                if (sub.isNotEmpty()) Text(sub, color = Muted, fontSize = 12.sp)
+            }
+        }
+        ItemMenu(vm, it, menu) { menu = false }
+    }
+}
+
+private fun humanSize(b: Long): String = when {
+    b < 0 -> ""
+    b >= 1_073_741_824 -> "%.2f GB".format(b / 1_073_741_824.0)
+    b >= 1_048_576 -> "%.1f MB".format(b / 1_048_576.0)
+    b >= 1024 -> "${b / 1024} KB"
+    else -> "$b B"
+}
