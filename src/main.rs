@@ -3,6 +3,8 @@
 mod auth;
 mod drive;
 mod meta;
+mod mpvlib;
+mod player;
 mod proxy;
 mod selftest;
 
@@ -40,15 +42,24 @@ struct Config {
     email: String,
     #[serde(default = "yes")]
     posters: bool,
+    #[serde(default = "full_volume")]
+    volume: u32,
 }
 
 fn yes() -> bool {
     true
 }
 
+fn full_volume() -> u32 {
+    100
+}
+
+/// Name of the player that runs inside the Foyer window. It is also the default when no player was chosen yet.
+const BUILTIN: &str = "Foyer player (built in)";
+
 impl Default for Config {
     fn default() -> Self {
-        Self { libraries: vec![], player: String::new(), custom_player: String::new(), email: String::new(), posters: true }
+        Self { libraries: vec![], player: String::new(), custom_player: String::new(), email: String::new(), posters: true, volume: 100 }
     }
 }
 
@@ -163,6 +174,10 @@ struct App {
     note: String,
     logo: egui::TextureHandle,
     proxy: Option<proxy::Proxy>,
+    egui_ctx: egui::Context,
+    player: Option<player::Player>,
+    player_item: Option<drive::Item>,
+    closing: Option<player::Player>,
     // posters
     has_tmdb: bool,
     req_tx: Sender<meta::Req>,
@@ -205,6 +220,10 @@ impl App {
                 ctx.request_repaint();
             });
         }
+        // Unpack and load the player library in the background so the first Play is quick.
+        std::thread::spawn(|| {
+            let _ = mpvlib::api();
+        });
         let (req_tx, req_rx) = channel();
         let (out_tx, out_rx) = channel();
         let gen = Arc::new(AtomicU64::new(0));
@@ -227,6 +246,10 @@ impl App {
             note: String::new(),
             logo,
             proxy: None,
+            egui_ctx: cc.egui_ctx.clone(),
+            player: None,
+            player_item: None,
+            closing: None,
             has_tmdb,
             req_tx,
             out_rx,
@@ -339,7 +362,8 @@ impl App {
     }
 
     fn players(&self) -> Vec<(String, String)> {
-        let mut p = detect_players();
+        let mut p = vec![(BUILTIN.to_string(), String::new())];
+        p.extend(detect_players());
         let c = self.cfg.custom_player.trim();
         if !c.is_empty() {
             p.push(("Custom".to_string(), c.to_string()));
@@ -348,10 +372,14 @@ impl App {
     }
 
     fn play(&mut self, item: &drive::Item, which: Option<(String, String)>) {
+        if self.player.is_some() || self.closing.is_some() {
+            self.note = "Please wait a moment, the player is closing.".into();
+            return;
+        }
         let list = self.players();
         let (pname, exe) = match which {
             Some(w) => w,
-            None => list.iter().find(|p| p.0 == self.cfg.player).or(list.first()).cloned().unwrap_or(("mpv".into(), find_mpv())),
+            None => list.iter().find(|p| p.0 == self.cfg.player).or(list.first()).cloned().unwrap_or((BUILTIN.into(), String::new())),
         };
         if self.proxy.is_none() {
             match proxy::start(self.google.clone()) {
@@ -363,12 +391,52 @@ impl App {
             }
         }
         let url = self.proxy.as_ref().map(|p| p.url(&item.id, &item.name)).unwrap_or_default();
-        let mut cmd = Command::new(&exe);
+        if pname == BUILTIN {
+            match player::Player::new(&self.egui_ctx, &url, &item.name, self.cfg.volume as f64) {
+                Ok(p) => {
+                    self.player = Some(p);
+                    self.player_item = Some(item.clone());
+                    self.note.clear();
+                    return;
+                }
+                Err(e) => {
+                    self.note = format!("The built-in player is not available ({}). Using an external player instead.", e);
+                    self.open_external(item, None);
+                    return;
+                }
+            }
+        }
+        self.launch(&pname, &exe, &url, &item.name);
+    }
+
+    /// Opens an item in the first external player (mpv unless another one is chosen as the default).
+    fn open_external(&mut self, item: &drive::Item, prefix: Option<String>) {
+        let list: Vec<(String, String)> = self.players().into_iter().filter(|p| p.0 != BUILTIN).collect();
+        let (pname, exe) = list.iter().find(|p| p.0 == self.cfg.player).or(list.first()).cloned().unwrap_or(("mpv".into(), find_mpv()));
+        if self.proxy.is_none() {
+            match proxy::start(self.google.clone()) {
+                Ok(p) => self.proxy = Some(p),
+                Err(e) => {
+                    self.note = e;
+                    return;
+                }
+            }
+        }
+        let url = self.proxy.as_ref().map(|p| p.url(&item.id, &item.name)).unwrap_or_default();
+        let before = prefix.or_else(|| if self.note.is_empty() { None } else { Some(self.note.clone()) });
+        self.launch(&pname, &exe, &url, &item.name);
+        if let Some(b) = before {
+            self.note = format!("{} {}", b, self.note);
+        }
+    }
+
+    fn launch(&mut self, pname: &str, exe: &str, url: &str, title: &str) {
+        let mut cmd = Command::new(exe);
         if pname == "mpv" {
-            cmd.arg(format!("--force-media-title={}", item.name));
+            cmd.arg(format!("--force-media-title={}", title));
         }
         match cmd.arg(url).spawn() {
-            Ok(_) => self.note = format!("Opening in {}: {}", pname, item.name),
+            Ok(_) => self.note = format!("Opening in {}: {}", pname, title),
             Err(e) => {
                 self.note = if pname == "mpv" {
                     format!("Could not start mpv ({}). Install it with: winget install mpv", e)
@@ -376,6 +444,22 @@ impl App {
                     format!("Could not start {} ({})", pname, e)
                 }
             }
+        }
+    }
+
+    /// Leaves the built-in player; with `external` set, also opens the same video in an external player.
+    fn end_player(&mut self, ctx: &egui::Context, external: Option<String>) {
+        if let Some(mut p) = self.player.take() {
+            self.cfg.volume = p.volume().round().clamp(0.0, 130.0) as u32;
+            save_config(&self.cfg);
+            p.begin_close(ctx);
+            self.closing = Some(p);
+        }
+        let item = self.player_item.take();
+        if let (Some(msg), Some(it)) = (external, item) {
+            self.open_external(&it, if msg.is_empty() { None } else { Some(format!("{}.", msg.trim_end_matches('.'))) });
+        } else {
+            self.note.clear();
         }
     }
 
@@ -523,7 +607,7 @@ impl App {
             ui.add_space(3.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Default player:").color(MUTED));
-                let current = if players.iter().any(|p| p.0 == self.cfg.player) { self.cfg.player.clone() } else { "mpv".to_string() };
+                let current = if players.iter().any(|p| p.0 == self.cfg.player) { self.cfg.player.clone() } else { BUILTIN.to_string() };
                 let mut chosen = current.clone();
                 egui::ComboBox::from_id_salt("player").selected_text(current.clone()).show_ui(ui, |ui| {
                     for (n, _) in &players {
@@ -773,6 +857,19 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _f: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.pump(&ctx);
+        if let Some(c) = self.closing.as_mut() {
+            if c.close_tick(ui) {
+                self.closing = None;
+            }
+        }
+        if let Some(p) = self.player.as_mut() {
+            match p.show(ui) {
+                player::Action::None => {}
+                player::Action::Close => self.end_player(&ctx, None),
+                player::Action::External(m) => self.end_player(&ctx, Some(m)),
+            }
+            return;
+        }
         match self.stage {
             Stage::Starting => self.view_starting(ui),
             Stage::SignedOut => self.view_sign_in(ui, &ctx),
@@ -836,6 +933,12 @@ fn main() -> eframe::Result<()> {
     if args.get(1).map(|s| s.as_str()) == Some("--selftest") {
         selftest::run(args.get(2).map(|s| s.as_str()).unwrap_or("foyer-selftest.txt"));
         return Ok(());
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("--mpv-check") {
+        let out = args.get(2).map(|s| s.as_str()).unwrap_or("foyer-mpv-check.txt");
+        let (report, ok) = mpvlib::self_check();
+        let _ = std::fs::write(out, format!("{}result: {}\n", report, if ok { "PASS" } else { "FAIL" }));
+        std::process::exit(if ok { 0 } else { 1 });
     }
     let icon = egui::IconData { rgba: include_bytes!("../assets/icon128.rgba").to_vec(), width: 128, height: 128 };
     let opts = eframe::NativeOptions {

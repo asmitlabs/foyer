@@ -15,6 +15,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Cache libmpv
+        uses: actions/cache@v4
+        with:
+          path: vendor
+          key: libmpv-${{ hashFiles('tools/fetch-libmpv.ps1') }}
+
+      - name: Fetch libmpv (pinned, SHA-256 checked)
+        shell: pwsh
+        run: ./tools/fetch-libmpv.ps1
+
       # No --locked here: CI may refresh Cargo.lock when a dependency changes, and uploads it
       # so it can be committed. The release workflow builds with --locked.
       - name: Unit tests
@@ -22,6 +32,20 @@ jobs:
 
       - name: Release build
         run: cargo build --release
+
+      - name: Check that the embedded libmpv loads and plays
+        shell: pwsh
+        run: |
+          Start-Process -FilePath target/release/foyer.exe -ArgumentList '--mpv-check','mpv-check.txt' -Wait -NoNewWindow
+          Get-Content mpv-check.txt
+          if (-not (Select-String -Path mpv-check.txt -Pattern 'result: PASS' -Quiet)) { throw 'libmpv self-check failed' }
+          "foyer.exe size: {0:N1} MB" -f ((Get-Item target/release/foyer.exe).Length / 1MB)
+
+      - name: Upload exe
+        uses: actions/upload-artifact@v7
+        with:
+          name: foyer-exe
+          path: target/release/foyer.exe
 
       - name: Upload lockfile
         uses: actions/upload-artifact@v7
