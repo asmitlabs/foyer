@@ -13,6 +13,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import fi.iki.elonen.NanoHTTPD
 import kotlinx.coroutines.runBlocking
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import java.security.SecureRandom
 
@@ -22,18 +23,26 @@ import java.security.SecureRandom
  * Nothing leaves the phone except the request to Google.
  */
 class ProxyServer : NanoHTTPD("127.0.0.1", 0) {
-    private val secret: String = ByteArray(16).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
+    private val random = SecureRandom()
 
-    fun url(id: String, name: String): String =
-        "http://127.0.0.1:$listeningPort/s/$secret/$id/${Uri.encode(name)}"
+    // One unguessable token per played video, each mapped to exactly one Drive file id.
+    // The file id is never taken from the request, so a token opens that one file only.
+    private val grants = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    fun url(id: String, name: String): String {
+        require(Regex("^[A-Za-z0-9_-]+$").matches(id)) { "Unexpected file id" }
+        val token = ByteArray(16).also { random.nextBytes(it) }.joinToString("") { "%02x".format(it) }
+        grants[token] = id
+        return "http://127.0.0.1:$listeningPort/s/$token/${Uri.encode(name)}"
+    }
 
     override fun serve(session: IHTTPSession): Response {
         val host = session.headers["host"].orEmpty()
         if (!(host.startsWith("127.0.0.1") || host.startsWith("localhost"))) return plain(Response.Status.FORBIDDEN, "Forbidden")
         val parts = session.uri.split("/").filter { it.isNotEmpty() }
-        if (parts.size < 3 || parts[0] != "s" || parts[1] != secret) return plain(Response.Status.NOT_FOUND, "Not found")
-        val id = parts[2]
-        val name = parts.getOrNull(3).orEmpty()
+        if (parts.size < 2 || parts[0] != "s") return plain(Response.Status.NOT_FOUND, "Not found")
+        val id = grants[parts[1]] ?: return plain(Response.Status.NOT_FOUND, "Not found")
+        val name = parts.getOrNull(2).orEmpty()
         val head = session.method == Method.HEAD
 
         val token = try {
@@ -42,8 +51,13 @@ class ProxyServer : NanoHTTPD("127.0.0.1", 0) {
             return plain(Response.Status.UNAUTHORIZED, "Sign in again in Foyer")
         }
         val range = if (head) "bytes=0-0" else session.headers["range"]
+        val target = "https://www.googleapis.com/drive/v3/files".toHttpUrl().newBuilder()
+            .addPathSegment(id)
+            .addQueryParameter("alt", "media")
+            .addQueryParameter("supportsAllDrives", "true")
+            .build()
         val req = Request.Builder()
-            .url("https://www.googleapis.com/drive/v3/files/$id?alt=media&supportsAllDrives=true")
+            .url(target)
             .header("Authorization", "Bearer $token")
             .apply { if (range != null) header("Range", range) }
             .build()
