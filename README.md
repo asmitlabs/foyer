@@ -41,4 +41,4 @@ Use Google Drive's own **Share** button on a folder and add a friend's Google ac
 
 ## Credits
 
-Interface font: Space Grotesk, SIL Open Font License 1.1 (`assets/OFL-SpaceGrotesk.txt`). Licensed under MIT, see `LICENSE`.
+Interface font: Space Grotesk, SIL Open Font License 1.1 (`assets/OFL-SpaceGrotesk.txt`). Foyer plays video with [mpv](https://mpv.io) (libmpv), which is free software under the GPL, so Foyer is licensed under the **GNU General Public License v3.0 or later**. See `LICENSE` and `THIRD-PARTY-NOTICES.md`. Copyright (C) 2026 Asmit Labs.

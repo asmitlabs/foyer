@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Foyer by Asmit Labs: your Google Drive movies and TV shows, played in mpv or any player"
 authors = ["Asmit Labs"]
 edition = "2021"
-license = "MIT"
+license = "GPL-3.0-or-later"
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts"] }
