@@ -108,6 +108,25 @@ pub fn guess(name: &str, is_file: bool) -> Guess {
     Guess { title, year, episode }
 }
 
+/// Folder names like "Season 3", "S02", "Specials" or "Featurettes" are parts of a show, not titles.
+pub fn is_generic(name: &str) -> bool {
+    let l = name.to_lowercase();
+    let first = l.split(|c: char| !c.is_alphanumeric()).find(|t| !t.is_empty()).unwrap_or("");
+    matches!(
+        first,
+        "season" | "seasons" | "series" | "specials" | "special" | "extras" | "extra" | "featurettes" | "bonus" | "sample" | "subs" | "subtitles" | "disc" | "cd"
+    ) || season_kind(first) > 0
+}
+
+/// True for the folder of a TV show (its name carries a season marker). Inside it, posters make no sense.
+pub fn is_show_folder(name: &str) -> bool {
+    let cleaned: String = name.chars().map(|c| if matches!(c, '.' | '_' | '(' | ')' | '[' | ']' | '{' | '}') { ' ' } else { c }).collect();
+    cleaned.split_whitespace().any(|t| {
+        let l = t.to_ascii_lowercase();
+        season_kind(t) > 0 || l == "season" || l == "seasons"
+    })
+}
+
 pub fn key_of(g: &Guess) -> String {
     format!("{}|{}", g.title.to_lowercase(), g.year.map(|y| y.to_string()).unwrap_or_default())
 }
@@ -296,6 +315,18 @@ mod tests {
         let x = g("The Matrix (1999)", false);
         assert_eq!(x.title, "The Matrix");
         assert_eq!(x.year, Some(1999));
+    }
+
+    #[test]
+    fn season_and_extras_folders_are_not_titles() {
+        for n in ["Season 1", "Season 08", "S02", "Specials", "Featurettes", "Extras", "Series 3"] {
+            assert!(is_generic(n), "{}", n);
+        }
+        assert!(!is_generic("Open Season 2 (2008)"));
+        assert!(!is_generic("Brooklyn Nine-Nine (2013)"));
+        assert!(is_show_folder("Brooklyn Nine-Nine (2013) Season 1-8 S01-S08 (1080p BluRay x265)"));
+        assert!(is_show_folder("The Chosen S04"));
+        assert!(!is_show_folder("Inception (2010)"));
     }
 
     #[test]

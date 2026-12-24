@@ -443,13 +443,15 @@ impl App {
             .collect();
         let videos: Vec<&drive::Item> = rows.iter().filter(|i| i.is_video()).collect();
         let episode_folder = !videos.is_empty() && videos.iter().filter(|i| meta::guess(&i.name, true).episode).count() * 2 >= videos.len();
-        let grid = self.cfg.posters && self.has_tmdb && !at_home && !episode_folder;
+        let in_show = self.path.last().map(|p| meta::is_show_folder(&p.1)).unwrap_or(false);
+        let generic = rows.iter().filter(|i| i.is_dir() && meta::is_generic(&i.name)).count();
+        let grid = self.cfg.posters && self.has_tmdb && !at_home && !episode_folder && !in_show && generic * 2 < rows.len().max(1);
 
         if grid {
             let gen = self.gen.load(Ordering::SeqCst);
             for it in rows.iter().filter(|i| i.is_dir() || i.is_video()) {
                 let g = meta::guess(&it.name, !it.is_dir());
-                if g.episode {
+                if g.episode || meta::is_generic(&it.name) {
                     continue;
                 }
                 let k = meta::key_of(&g);
@@ -483,16 +485,6 @@ impl App {
                 if ui.button("Refresh").clicked() {
                     nav = Some(Nav::Refresh);
                 }
-                ui.separator();
-                if ui.link("Home").clicked() {
-                    nav = Some(Nav::Trunc(0));
-                }
-                for i in 0..self.path.len() {
-                    ui.label(RichText::new(">").color(DIM));
-                    if ui.link(self.path[i].1.clone()).clicked() {
-                        nav = Some(Nav::Trunc(i + 1));
-                    }
-                }
                 if self.loading.contains(&key) {
                     ui.spinner();
                 }
@@ -509,6 +501,20 @@ impl App {
                         save_config(&self.cfg);
                     }
                 });
+            });
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                if ui.link("Home").clicked() {
+                    nav = Some(Nav::Trunc(0));
+                }
+                for i in 0..self.path.len() {
+                    ui.label(RichText::new(">").color(DIM));
+                    let full = self.path[i].1.clone();
+                    let short = if full.chars().count() > 46 { format!("{}...", full.chars().take(44).collect::<String>()) } else { full.clone() };
+                    if ui.link(short).on_hover_text(full).clicked() {
+                        nav = Some(Nav::Trunc(i + 1));
+                    }
+                }
             });
             ui.add_space(4.0);
         });
