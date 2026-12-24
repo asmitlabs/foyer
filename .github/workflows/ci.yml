@@ -15,8 +15,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # No --locked here: CI may refresh Cargo.lock when a dependency changes, and uploads it
+      # so it can be committed. The release workflow builds with --locked.
       - name: Unit tests
-        run: cargo test --locked
+        run: cargo test
 
       - name: Release build
-        run: cargo build --release --locked
+        run: cargo build --release
+
+      - name: Upload lockfile
+        uses: actions/upload-artifact@v7
+        with:
+          name: cargo-lock
+          path: Cargo.lock

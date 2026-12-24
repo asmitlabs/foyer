@@ -18,6 +18,7 @@ jobs:
     env:
       FOYER_GOOGLE_CLIENT_ID: ${{ secrets.FOYER_GOOGLE_CLIENT_ID }}
       FOYER_GOOGLE_CLIENT_SECRET: ${{ secrets.FOYER_GOOGLE_CLIENT_SECRET }}
+      FOYER_TMDB_KEY: ${{ secrets.FOYER_TMDB_KEY }}
     steps:
       - uses: actions/checkout@v7
 

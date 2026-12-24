@@ -36,16 +36,21 @@
         <li>File and folder names, sizes and dates are read from Drive to show them to you in the app.</li>
         <li>When you play a video, its data is fetched from Google Drive on your computer and handed to your video player through a link that works only on your own computer.</li>
         <li>Your email address is used only to display it in the app.</li>
+        <li>If posters are on, film and show titles taken from file names are looked up on TMDB (see below).</li>
       </ul>
-      <p>Foyer does not use your information for advertising, profiling or analytics, and does not sell or share it.</p>
+      <p>Foyer does not use your information for advertising, profiling or analytics, and does not sell it. Apart from the poster lookups below, it is not shared with anyone.</p>
+
+      <h2>Posters and film details (TMDB)</h2>
+      <p>To show posters and short descriptions, Foyer takes a film or show title (and year, when the name contains one) from a file or folder name in your Drive and sends only that text to the <a href="https://www.themoviedb.org">TMDB</a> service, then downloads the poster picture from TMDB's image server. No Google account details, email address or file contents are sent. TMDB sees your IP address, as any web service does. Results are kept on your computer so each title is asked for once. You can turn this off with the <b>Posters</b> button in the app, and then nothing is sent to TMDB.</p>
+      <p>This product uses the TMDB API but is not endorsed or certified by TMDB.</p>
 
       <h2>Google user data</h2>
-      <p>Foyer's use and transfer to any other app of information received from Google APIs will adhere to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements. Data from Google is used only to provide the features you see in the app, is never transferred to Asmit Labs or any third party, and is never used to train AI or machine-learning models.</p>
+      <p>Foyer's use and transfer to any other app of information received from Google APIs will adhere to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements. Data from Google is used only to provide the features you see in the app. The only part of it that leaves your computer is the film and show titles sent to TMDB for posters, described above, and you can turn that off. Asmit Labs never receives it, and it is never sold, used for advertising, or used to train AI or machine-learning models.</p>
 
       <h2>Where it is stored and for how long</h2>
       <ul>
         <li>Your Google sign-in token is stored in Windows Credential Manager on your computer. It is removed when you choose <b>Sign out</b>.</li>
-        <li>Your settings (chosen library folders, chosen player and your email address) are stored on your computer in <code>%APPDATA%\foyer</code>. Deleting that folder removes them.</li>
+        <li>Your settings (chosen library folders, chosen player and your email address) are stored on your computer in <code>%APPDATA%\foyer</code>. Deleting that folder removes them. The same folder holds the poster pictures and film details that were fetched from TMDB.</li>
         <li>Asmit Labs runs no server for Foyer. There is no account with us, no database and no analytics.</li>
         <li>Foyer's web site has no cookies and no trackers.</li>
       </ul>

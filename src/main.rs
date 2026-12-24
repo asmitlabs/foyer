@@ -2,6 +2,7 @@
 
 mod auth;
 mod drive;
+mod meta;
 mod proxy;
 mod selftest;
 
@@ -10,6 +11,7 @@ use egui::{Color32, RichText};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
@@ -22,7 +24,11 @@ const MUTED: Color32 = Color32::from_rgb(0xa9, 0xac, 0xb5);
 const DIM: Color32 = Color32::from_rgb(0x6b, 0x6f, 0x7a);
 const WARN: Color32 = Color32::from_rgb(0xe8, 0x7a, 0x6a);
 
-#[derive(Serialize, Deserialize, Default, Clone)]
+const CARD_W: f32 = 150.0;
+const POSTER_H: f32 = 225.0;
+const CARD_H: f32 = 275.0;
+
+#[derive(Serialize, Deserialize, Clone)]
 struct Config {
     #[serde(default)]
     libraries: Vec<(String, String)>,
@@ -32,6 +38,18 @@ struct Config {
     custom_player: String,
     #[serde(default)]
     email: String,
+    #[serde(default = "yes")]
+    posters: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self { libraries: vec![], player: String::new(), custom_player: String::new(), email: String::new(), posters: true }
+    }
 }
 
 fn config_path() -> std::path::PathBuf {
@@ -126,6 +144,8 @@ enum Nav {
     RemoveLibrary(String),
 }
 
+type PlayWith = Option<(drive::Item, (String, String))>;
+
 struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -143,6 +163,15 @@ struct App {
     note: String,
     logo: egui::TextureHandle,
     proxy: Option<proxy::Proxy>,
+    // posters
+    has_tmdb: bool,
+    req_tx: Sender<meta::Req>,
+    out_rx: Receiver<meta::Out>,
+    gen: Arc<AtomicU64>,
+    asked: HashSet<String>,
+    done: HashSet<String>,
+    metas: HashMap<String, meta::Meta>,
+    tex: HashMap<String, egui::TextureHandle>,
 }
 
 impl App {
@@ -176,6 +205,11 @@ impl App {
                 ctx.request_repaint();
             });
         }
+        let (req_tx, req_rx) = channel();
+        let (out_tx, out_rx) = channel();
+        let gen = Arc::new(AtomicU64::new(0));
+        let has_tmdb = meta::api_key().is_some();
+        meta::spawn_worker(req_rx, out_tx, gen.clone(), cc.egui_ctx.clone());
         Self {
             tx,
             rx,
@@ -193,11 +227,24 @@ impl App {
             note: String::new(),
             logo,
             proxy: None,
+            has_tmdb,
+            req_tx,
+            out_rx,
+            gen,
+            asked: HashSet::new(),
+            done: HashSet::new(),
+            metas: HashMap::new(),
+            tex: HashMap::new(),
         }
     }
 
     fn cur_key(&self) -> String {
         self.path.last().map(|p| p.0.clone()).unwrap_or_else(|| "home".to_string())
+    }
+
+    fn left_folder(&mut self) {
+        self.gen.fetch_add(1, Ordering::SeqCst);
+        self.selected = None;
     }
 
     fn ensure(&mut self, ctx: &egui::Context, key: &str) {
@@ -237,10 +284,11 @@ impl App {
         self.loading.clear();
         self.path.clear();
         self.note.clear();
+        self.left_folder();
         self.stage = Stage::SignedOut;
     }
 
-    fn pump(&mut self) {
+    fn pump(&mut self, ctx: &egui::Context) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Boot(ok) => self.stage = if ok { Stage::Ready } else { Stage::SignedOut },
@@ -266,6 +314,24 @@ impl App {
                         Err(e) => {
                             self.errors.insert(k, e);
                         }
+                    }
+                }
+            }
+        }
+        while let Ok(o) = self.out_rx.try_recv() {
+            match o {
+                meta::Out::Skipped(k) => {
+                    self.asked.remove(&k);
+                }
+                meta::Out::Done { key, meta, image } => {
+                    self.asked.remove(&key);
+                    self.done.insert(key.clone());
+                    if let Some(m) = meta {
+                        self.metas.insert(key.clone(), m);
+                    }
+                    if let Some(img) = image {
+                        let t = ctx.load_texture(format!("poster-{}", key), img, egui::TextureOptions::LINEAR);
+                        self.tex.insert(key, t);
                     }
                 }
             }
@@ -359,7 +425,50 @@ impl App {
         let key = self.cur_key();
         self.ensure(ctx, &key);
         let mut nav: Option<Nav> = None;
+        let mut play: Option<drive::Item> = None;
+        let mut play_with: PlayWith = None;
         let players = self.players();
+        let libs = self.cfg.libraries.clone();
+        let at_home = self.path.is_empty();
+
+        // The items to show, after the filter box.
+        let f = self.filter.to_lowercase();
+        let rows: Vec<drive::Item> = self
+            .cache
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|i| f.is_empty() || i.name.to_lowercase().contains(&f))
+            .collect();
+        let videos: Vec<&drive::Item> = rows.iter().filter(|i| i.is_video()).collect();
+        let episode_folder = !videos.is_empty() && videos.iter().filter(|i| meta::guess(&i.name, true).episode).count() * 2 >= videos.len();
+        let grid = self.cfg.posters && self.has_tmdb && !at_home && !episode_folder;
+
+        if grid {
+            let gen = self.gen.load(Ordering::SeqCst);
+            for it in rows.iter().filter(|i| i.is_dir() || i.is_video()) {
+                let g = meta::guess(&it.name, !it.is_dir());
+                if g.episode {
+                    continue;
+                }
+                let k = meta::key_of(&g);
+                if !self.asked.contains(&k) && !self.done.contains(&k) {
+                    self.asked.insert(k.clone());
+                    let _ = self.req_tx.send(meta::Req { gen, key: k, guess: g });
+                }
+            }
+        }
+
+        // Details of the selected item, when posters are on.
+        let detail: Option<(drive::Item, Option<meta::Meta>, Option<egui::TextureId>)> = if grid {
+            self.selected.as_ref().and_then(|sel| rows.iter().find(|i| &i.id == sel)).map(|it| {
+                let k = meta::key_of(&meta::guess(&it.name, !it.is_dir()));
+                (it.clone(), self.metas.get(&k).cloned(), self.tex.get(&k).map(|t| t.id()))
+            })
+        } else {
+            None
+        };
 
         egui::Panel::top("nav").show(ui, |ui| {
             ui.add_space(4.0);
@@ -394,7 +503,11 @@ impl App {
                     if !self.cfg.email.is_empty() {
                         ui.label(RichText::new(self.cfg.email.clone()).color(MUTED));
                     }
-                    ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter...").desired_width(160.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter...").desired_width(150.0));
+                    if self.has_tmdb && ui.selectable_label(self.cfg.posters, "Posters").clicked() {
+                        self.cfg.posters = !self.cfg.posters;
+                        save_config(&self.cfg);
+                    }
                 });
             });
             ui.add_space(4.0);
@@ -417,119 +530,161 @@ impl App {
                 }
                 ui.label(RichText::new("Other player (.exe):").color(MUTED));
                 let before = self.cfg.custom_player.clone();
-                ui.add(egui::TextEdit::singleline(&mut self.cfg.custom_player).hint_text("optional path").desired_width(260.0));
+                ui.add(egui::TextEdit::singleline(&mut self.cfg.custom_player).hint_text("optional path").desired_width(240.0));
                 if before != self.cfg.custom_player {
                     save_config(&self.cfg);
                 }
                 ui.label(RichText::new(self.note.clone()).color(MUTED));
             });
+            if self.has_tmdb && self.cfg.posters {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("This product uses the TMDB API but is not endorsed or certified by TMDB.").size(11.0).color(DIM));
+                    if ui.link(RichText::new("themoviedb.org").size(11.0)).clicked() {
+                        let _ = webbrowser::open("https://www.themoviedb.org");
+                    }
+                });
+            }
             ui.add_space(3.0);
         });
+
+        if let Some((it, m, tex)) = &detail {
+            egui::Panel::right("detail").default_size(290.0).show(ui, |ui| {
+                ui.add_space(8.0);
+                if let Some(t) = tex {
+                    ui.add(egui::Image::new(egui::load::SizedTexture::new(*t, egui::vec2(220.0, 330.0))));
+                }
+                let title = m.as_ref().map(|m| m.title.clone()).unwrap_or_else(|| it.name.clone());
+                ui.add_space(6.0);
+                ui.label(RichText::new(title).size(20.0).strong());
+                if let Some(m) = m {
+                    let kind = if m.kind == "tv" { "Series" } else { "Film" };
+                    let mut line = vec![kind.to_string()];
+                    if !m.year.is_empty() {
+                        line.push(m.year.clone());
+                    }
+                    if m.rating > 0.0 {
+                        line.push(format!("{:.1} / 10", m.rating));
+                    }
+                    ui.label(RichText::new(line.join("  -  ")).color(AMBER));
+                    ui.add_space(6.0);
+                    if !m.overview.is_empty() {
+                        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                            ui.label(RichText::new(m.overview.clone()).color(MUTED));
+                        });
+                    }
+                }
+                ui.add_space(10.0);
+                if it.is_video() {
+                    let b = egui::Button::new(RichText::new("Play").color(INK).strong()).fill(AMBER).min_size(egui::vec2(120.0, 32.0));
+                    if ui.add(b).clicked() {
+                        play = Some(it.clone());
+                    }
+                } else if it.is_dir() && ui.button("Open").clicked() {
+                    nav = Some(Nav::Into(it.id.clone(), it.name.clone()));
+                }
+            });
+        }
 
         egui::CentralPanel::default().show(ui, |ui| {
             if let Some(e) = self.errors.get(&key) {
                 ui.colored_label(WARN, e);
             }
-            let f = self.filter.to_lowercase();
-            let rows: Vec<drive::Item> = self
-                .cache
-                .get(&key)
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|i| f.is_empty() || i.name.to_lowercase().contains(&f))
-                .collect();
-            let at_home = self.path.is_empty();
-            let mut play: Option<drive::Item> = None;
-            let mut play_with: Option<(drive::Item, (String, String))> = None;
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                egui::Grid::new("files").striped(true).num_columns(3).min_col_width(90.0).show(ui, |ui| {
-                    ui.label(RichText::new("Name").color(MUTED));
-                    ui.label(RichText::new("Size").color(MUTED));
-                    ui.label(RichText::new(if at_home { "From" } else { "Modified" }).color(MUTED));
-                    ui.end_row();
-                    for it in &rows {
-                        let sel = self.selected.as_deref() == Some(it.id.as_str());
-                        let r = ui
-                            .horizontal(|ui| {
-                                file_icon(ui, if it.is_dir() { 0 } else if it.is_video() { 1 } else { 2 });
-                                ui.selectable_label(sel, it.name.clone())
-                            })
-                            .inner;
-                        if r.clicked() {
-                            self.selected = Some(it.id.clone());
-                        }
-                        if r.double_clicked() {
-                            if it.is_dir() {
-                                nav = Some(Nav::Into(it.id.clone(), it.name.clone()));
-                            } else if it.is_video() {
-                                play = Some(it.clone());
+            if grid {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(14.0, 14.0);
+                        for it in rows.iter().filter(|i| i.is_dir() || i.is_video()) {
+                            let g = meta::guess(&it.name, !it.is_dir());
+                            let k = meta::key_of(&g);
+                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(CARD_W, CARD_H), egui::Sense::click());
+                            let sel = self.selected.as_deref() == Some(it.id.as_str());
+                            let title = match self.metas.get(&k) {
+                                Some(m) if !m.year.is_empty() => format!("{} ({})", m.title, m.year),
+                                Some(m) => m.title.clone(),
+                                None => if g.title.is_empty() { it.name.clone() } else { g.title.clone() },
+                            };
+                            draw_card(ui, rect, &resp, it, &title, self.tex.get(&k), sel);
+                            if resp.clicked() {
+                                self.selected = Some(it.id.clone());
                             }
-                        }
-                        r.context_menu(|ui| {
-                            if it.is_dir() {
-                                if ui.button("Open").clicked() {
+                            if resp.double_clicked() {
+                                if it.is_dir() {
                                     nav = Some(Nav::Into(it.id.clone(), it.name.clone()));
-                                    ui.close();
-                                }
-                                if it.id != "root" {
-                                    let is_lib = self.cfg.libraries.iter().any(|l| l.0 == it.id);
-                                    if is_lib {
-                                        if ui.button("Remove from my libraries").clicked() {
-                                            nav = Some(Nav::RemoveLibrary(it.id.clone()));
-                                            ui.close();
-                                        }
-                                    } else if ui.button("Use as a library").clicked() {
-                                        nav = Some(Nav::AddLibrary(it.id.clone(), it.name.clone()));
-                                        ui.close();
-                                    }
-                                }
-                            } else if it.is_video() {
-                                for p in &players {
-                                    if ui.button(format!("Play in {}", p.0)).clicked() {
-                                        play_with = Some((it.clone(), p.clone()));
-                                        ui.close();
-                                    }
+                                } else {
+                                    play = Some(it.clone());
                                 }
                             }
-                        });
-                        ui.label(if it.is_dir() { String::new() } else { human(it.size) });
-                        if at_home {
-                            ui.label(RichText::new(it.section.clone()).color(MUTED));
-                        } else {
-                            ui.label(short_date(&it.modified));
+                            resp.context_menu(|ui| item_menu(ui, it, &players, &libs, &mut nav, &mut play_with));
                         }
-                        ui.end_row();
-                    }
-                });
-                if rows.is_empty() && !self.loading.contains(&key) && !self.errors.contains_key(&key) {
-                    if at_home {
-                        ui.label("Nothing here yet. Right-click a folder and choose \"Use as a library\", or ask a friend to share a folder with your Google account.");
-                    } else {
+                    });
+                    if rows.is_empty() && !self.loading.contains(&key) && !self.errors.contains_key(&key) {
                         ui.label("(empty)");
                     }
-                }
-            });
-            if let Some(it) = play {
-                self.play(&it, None);
-            }
-            if let Some((it, p)) = play_with {
-                self.play(&it, Some(p));
+                });
+            } else {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    egui::Grid::new("files").striped(true).num_columns(3).min_col_width(90.0).show(ui, |ui| {
+                        ui.label(RichText::new("Name").color(MUTED));
+                        ui.label(RichText::new("Size").color(MUTED));
+                        ui.label(RichText::new(if at_home { "From" } else { "Modified" }).color(MUTED));
+                        ui.end_row();
+                        for it in &rows {
+                            let sel = self.selected.as_deref() == Some(it.id.as_str());
+                            let r = ui
+                                .horizontal(|ui| {
+                                    file_icon(ui, if it.is_dir() { 0 } else if it.is_video() { 1 } else { 2 });
+                                    ui.selectable_label(sel, it.name.clone())
+                                })
+                                .inner;
+                            if r.clicked() {
+                                self.selected = Some(it.id.clone());
+                            }
+                            if r.double_clicked() {
+                                if it.is_dir() {
+                                    nav = Some(Nav::Into(it.id.clone(), it.name.clone()));
+                                } else if it.is_video() {
+                                    play = Some(it.clone());
+                                }
+                            }
+                            r.context_menu(|ui| item_menu(ui, it, &players, &libs, &mut nav, &mut play_with));
+                            ui.label(if it.is_dir() { String::new() } else { human(it.size) });
+                            if at_home {
+                                ui.label(RichText::new(it.section.clone()).color(MUTED));
+                            } else {
+                                ui.label(short_date(&it.modified));
+                            }
+                            ui.end_row();
+                        }
+                    });
+                    if rows.is_empty() && !self.loading.contains(&key) && !self.errors.contains_key(&key) {
+                        if at_home {
+                            ui.label("Nothing here yet. Right-click a folder and choose \"Use as a library\", or ask a friend to share a folder with your Google account.");
+                        } else {
+                            ui.label("(empty)");
+                        }
+                    }
+                });
             }
         });
 
+        if let Some(it) = play {
+            self.play(&it, None);
+        }
+        if let Some((it, p)) = play_with {
+            self.play(&it, Some(p));
+        }
         match nav {
             Some(Nav::Up) => {
                 self.path.pop();
-                self.selected = None;
+                self.left_folder();
             }
             Some(Nav::Trunc(n)) => {
                 self.path.truncate(n);
-                self.selected = None;
+                self.left_folder();
             }
             Some(Nav::Into(id, name)) => {
                 self.path.push((id, name));
-                self.selected = None;
+                self.left_folder();
                 self.filter.clear();
             }
             Some(Nav::Refresh) => {
@@ -552,10 +707,66 @@ impl App {
     }
 }
 
+fn item_menu(ui: &mut egui::Ui, it: &drive::Item, players: &[(String, String)], libs: &[(String, String)], nav: &mut Option<Nav>, play_with: &mut PlayWith) {
+    if it.is_dir() {
+        if ui.button("Open").clicked() {
+            *nav = Some(Nav::Into(it.id.clone(), it.name.clone()));
+            ui.close();
+        }
+        if it.id != "root" {
+            if libs.iter().any(|l| l.0 == it.id) {
+                if ui.button("Remove from my libraries").clicked() {
+                    *nav = Some(Nav::RemoveLibrary(it.id.clone()));
+                    ui.close();
+                }
+            } else if ui.button("Use as a library").clicked() {
+                *nav = Some(Nav::AddLibrary(it.id.clone(), it.name.clone()));
+                ui.close();
+            }
+        }
+    } else if it.is_video() {
+        for p in players {
+            if ui.button(format!("Play in {}", p.0)).clicked() {
+                *play_with = Some((it.clone(), p.clone()));
+                ui.close();
+            }
+        }
+    }
+}
+
+fn draw_card(ui: &egui::Ui, rect: egui::Rect, resp: &egui::Response, it: &drive::Item, title: &str, tex: Option<&egui::TextureHandle>, selected: bool) {
+    let p = ui.painter();
+    p.rect_filled(rect, 8.0, if selected { Color32::from_rgb(0x2d, 0x31, 0x3d) } else { RAISED });
+    let poster = egui::Rect::from_min_size(rect.min, egui::vec2(CARD_W, POSTER_H));
+    match tex {
+        Some(t) => {
+            p.image(t.id(), poster, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        None => {
+            let c = poster.center();
+            if it.is_dir() {
+                p.rect_filled(egui::Rect::from_center_size(c + egui::vec2(0.0, 6.0), egui::vec2(62.0, 44.0)), 6.0, AMBER);
+                p.rect_filled(egui::Rect::from_min_size(c + egui::vec2(-31.0, -24.0), egui::vec2(26.0, 12.0)), 3.0, AMBER);
+            } else {
+                p.circle_stroke(c, 28.0, egui::Stroke::new(2.0, AMBER));
+                let pts = vec![c + egui::vec2(-8.0, -13.0), c + egui::vec2(-8.0, 13.0), c + egui::vec2(15.0, 0.0)];
+                p.add(egui::Shape::convex_polygon(pts, AMBER, egui::Stroke::NONE));
+            }
+        }
+    }
+    if selected || resp.hovered() {
+        p.rect_stroke(rect, 8.0, egui::Stroke::new(if selected { 2.0 } else { 1.0 }, AMBER), egui::StrokeKind::Inside);
+    }
+    let mut job = egui::text::LayoutJob::simple(title.to_string(), egui::FontId::proportional(13.0), PAPER, CARD_W - 16.0);
+    job.wrap.max_rows = 2;
+    let galley = p.layout_job(job);
+    p.galley(rect.min + egui::vec2(8.0, POSTER_H + 6.0), galley, PAPER);
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _f: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.pump();
+        self.pump(&ctx);
         match self.stage {
             Stage::Starting => self.view_starting(ui),
             Stage::SignedOut => self.view_sign_in(ui, &ctx),
@@ -623,8 +834,8 @@ fn main() -> eframe::Result<()> {
     let icon = egui::IconData { rgba: include_bytes!("../assets/icon128.rgba").to_vec(), width: 128, height: 128 };
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1000.0, 640.0])
-            .with_min_inner_size([720.0, 480.0])
+            .with_inner_size([1100.0, 700.0])
+            .with_min_inner_size([760.0, 500.0])
             .with_title("Foyer - Asmit Labs")
             .with_icon(Arc::new(icon)),
         ..Default::default()
