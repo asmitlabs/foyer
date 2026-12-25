@@ -12,6 +12,7 @@ mod player;
 mod progress;
 mod proxy;
 mod selftest;
+mod subs;
 
 use eframe::egui;
 use egui::{Color32, RichText};
@@ -542,10 +543,18 @@ impl App {
         self.launch(&pname, &exe, &url, &item.name);
     }
 
-    /// mpv per-file options for a video of the folder being played: the show's remembered languages.
-    fn file_options(&self, _item: &drive::Item) -> String {
+    /// mpv per-file options for a video of the folder being played: the show's remembered languages, and subtitle
+    /// files that sit next to the video on Drive.
+    fn file_options(&self, item: &drive::Item) -> String {
         let l = langs::show_key(&self.player_path).and_then(|k| self.cfg.show_langs.get(&k).cloned()).unwrap_or_default();
-        langs::load_options(&l)
+        let mut opts = vec![langs::load_options(&l)];
+        let folder = self.player_path.last().and_then(|p| self.cache.get(&p.0));
+        if let (Some(folder), Some(px)) = (folder, self.proxy.as_ref()) {
+            let urls: Vec<String> = subs::sidecars(item, folder).iter().map(|s| px.url(&s.id, &s.name)).collect();
+            opts.push(subs::load_option(&urls));
+        }
+        opts.retain(|o| !o.is_empty());
+        opts.join(",")
     }
 
     /// Remembers a language picked by hand for the show that is playing.
