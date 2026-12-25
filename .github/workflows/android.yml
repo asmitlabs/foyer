@@ -4,12 +4,13 @@ on:
   push:
     branches: [main]
     paths: ["android/**", ".github/workflows/android.yml"]
+    tags: ["v*"]
   pull_request:
     paths: ["android/**", ".github/workflows/android.yml"]
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -44,12 +45,27 @@ jobs:
           FOYER_ANDROID_CLIENT_ID: ${{ secrets.FOYER_ANDROID_CLIENT_ID }}
           FOYER_TMDB_KEY: ${{ secrets.FOYER_TMDB_KEY }}
           VERSION_NAME: ${{ github.ref_type == 'tag' && github.ref_name || '0.0.0-ci' }}
+          VERSION_CODE: ${{ github.run_number }}
         run: gradle --no-daemon assembleRelease
 
       - name: Name the APK
-        run: cp android/app/build/outputs/apk/release/app-release.apk foyer.apk
+        run: |
+          cp android/app/build/outputs/apk/release/app-release.apk foyer.apk
+          sha256sum foyer.apk | awk '{print $1 "  foyer.apk"}' > foyer.apk.sha256
 
       - uses: actions/upload-artifact@v7
         with:
           name: foyer-apk
           path: foyer.apk
+
+      # On a version tag, attach the APK to the release that release.yml creates for the Windows app.
+      - name: Attach to the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in $(seq 1 40); do
+            if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then break; fi
+            echo "waiting for the release to exist ($i)"; sleep 30
+          done
+          gh release upload "$GITHUB_REF_NAME" foyer.apk foyer.apk.sha256 --clobber --repo "$GITHUB_REPOSITORY"
