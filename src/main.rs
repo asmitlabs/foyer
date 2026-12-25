@@ -44,6 +44,9 @@ struct Config {
     posters: bool,
     #[serde(default = "full_volume")]
     volume: u32,
+    /// Subtitle size in percent (100 = normal).
+    #[serde(default = "full_volume")]
+    sub_scale: u32,
 }
 
 fn yes() -> bool {
@@ -59,7 +62,7 @@ const BUILTIN: &str = "Foyer player (built in)";
 
 impl Default for Config {
     fn default() -> Self {
-        Self { libraries: vec![], player: String::new(), custom_player: String::new(), email: String::new(), posters: true, volume: 100 }
+        Self { libraries: vec![], player: String::new(), custom_player: String::new(), email: String::new(), posters: true, volume: 100, sub_scale: 100 }
     }
 }
 
@@ -392,7 +395,7 @@ impl App {
         }
         let url = self.proxy.as_ref().map(|p| p.url(&item.id, &item.name)).unwrap_or_default();
         if pname == BUILTIN {
-            match player::Player::new(&self.egui_ctx, &url, &item.name, self.cfg.volume as f64) {
+            match player::Player::new(&self.egui_ctx, &url, &item.name, self.cfg.volume as f64, self.cfg.sub_scale as f64 / 100.0) {
                 Ok(p) => {
                     self.player = Some(p);
                     self.player_item = Some(item.clone());
@@ -451,6 +454,7 @@ impl App {
     fn end_player(&mut self, ctx: &egui::Context, external: Option<String>) {
         if let Some(mut p) = self.player.take() {
             self.cfg.volume = p.volume().round().clamp(0.0, 130.0) as u32;
+            self.cfg.sub_scale = (p.sub_scale() * 100.0).round().clamp(30.0, 400.0) as u32;
             save_config(&self.cfg);
             p.begin_close(ctx);
             self.closing = Some(p);

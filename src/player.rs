@@ -92,6 +92,14 @@ pub fn track_label(t: &Track) -> String {
     s
 }
 
+const SUB_SCALE_MIN: f64 = 0.3;
+const SUB_SCALE_MAX: f64 = 4.0;
+
+/// Moves the subtitle size by `delta` (0.1 = 10%), kept between 30% and 400% and rounded to whole percents.
+pub fn step_sub_scale(cur: f64, delta: f64) -> f64 {
+    (((cur + delta) * 100.0).round() / 100.0).clamp(SUB_SCALE_MIN, SUB_SCALE_MAX)
+}
+
 pub fn fmt_time(secs: f64) -> String {
     let s = if secs.is_finite() && secs > 0.0 { secs as u64 } else { 0 };
     let (h, m, s) = (s / 3600, (s / 60) % 60, s % 60);
@@ -223,6 +231,7 @@ pub struct Player {
     buffering: bool,
     muted: bool,
     volume: f64,
+    sub_scale: f64,
     loaded: bool,
     err: Option<String>,
     last_log: String,
@@ -236,7 +245,7 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new(ctx: &egui::Context, url: &str, title: &str, volume: f64) -> Result<Player, String> {
+    pub fn new(ctx: &egui::Context, url: &str, title: &str, volume: f64, sub_scale: f64) -> Result<Player, String> {
         let api = mpvlib::api()?;
         let h = api.create()?;
         mpvlib::base_options(api, h);
@@ -251,6 +260,8 @@ impl Player {
         api.log_messages(h, "error");
         let volume = volume.clamp(0.0, 130.0);
         api.set(h, "volume", &format!("{}", volume));
+        let sub_scale = sub_scale.clamp(SUB_SCALE_MIN, SUB_SCALE_MAX);
+        api.set(h, "sub-scale", &format!("{}", sub_scale));
         if let Err(e) = api.command(h, &["loadfile", url]) {
             api.destroy(h);
             return Err(format!("mpv could not open the video: {}", e));
@@ -269,6 +280,7 @@ impl Player {
             buffering: false,
             muted: false,
             volume,
+            sub_scale,
             loaded: false,
             err: None,
             last_log: String::new(),
@@ -284,6 +296,15 @@ impl Player {
 
     pub fn volume(&self) -> f64 {
         self.volume
+    }
+
+    pub fn sub_scale(&self) -> f64 {
+        self.sub_scale
+    }
+
+    fn change_sub_scale(&mut self, delta: f64) {
+        self.sub_scale = step_sub_scale(self.sub_scale, delta);
+        self.api.set(self.h, "sub-scale", &format!("{}", self.sub_scale));
     }
 
     fn pump(&mut self) {
@@ -479,6 +500,16 @@ impl Player {
         if mute {
             self.toggle_mute();
         }
+        let (smaller, larger) = ctx.input_mut(|i| {
+            use egui::{Key, Modifiers};
+            (i.consume_key(Modifiers::NONE, Key::OpenBracket), i.consume_key(Modifiers::NONE, Key::CloseBracket))
+        });
+        if smaller {
+            self.change_sub_scale(-0.1);
+        }
+        if larger {
+            self.change_sub_scale(0.1);
+        }
         if full {
             self.set_fullscreen(&ctx, !self.fullscreen);
         }
@@ -486,7 +517,7 @@ impl Player {
             self.set_fullscreen(&ctx, false);
         }
         let moved = ctx.input(|i| i.pointer.delta().length_sq() > 0.0 || i.pointer.any_down());
-        if moved || space || left || right || up || down || mute || full || esc {
+        if moved || space || left || right || up || down || mute || full || esc || smaller || larger {
             self.last_active = Instant::now();
         }
 
@@ -650,6 +681,15 @@ impl Player {
                 }
             });
 
+            ui.label(egui::RichText::new("Size").color(MUTED));
+            if ui.button("A-").on_hover_text("Smaller subtitles ([)").clicked() {
+                self.change_sub_scale(-0.1);
+            }
+            ui.label(egui::RichText::new(format!("{}%", (self.sub_scale * 100.0).round() as i64)).color(MUTED));
+            if ui.button("A+").on_hover_text("Larger subtitles (])").clicked() {
+                self.change_sub_scale(0.1);
+            }
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button(if self.fullscreen { "Exit full screen" } else { "Full screen" }).clicked() {
                     self.set_fullscreen(ctx, !self.fullscreen);
@@ -668,6 +708,20 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subtitle_size_steps_and_limits() {
+        assert_eq!(step_sub_scale(1.0, 0.1), 1.1);
+        assert_eq!(step_sub_scale(1.0, -0.1), 0.9);
+        assert_eq!(step_sub_scale(0.3, -0.1), 0.3);
+        assert_eq!(step_sub_scale(4.0, 0.1), 4.0);
+        // repeated steps do not drift away from whole percents
+        let mut s = 1.0;
+        for _ in 0..7 {
+            s = step_sub_scale(s, 0.1);
+        }
+        assert_eq!(s, 1.7);
+    }
 
     #[test]
     fn time_formatting() {
