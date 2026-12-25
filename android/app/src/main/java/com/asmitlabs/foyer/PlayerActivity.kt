@@ -91,6 +91,8 @@ class PlayerState {
     var title by mutableStateOf("")
     var subScale by mutableStateOf(1.0)
     var inPip by mutableStateOf(false)
+    /** Size text when the player is asking whether to delete a finished download, else empty. */
+    var askDelete by mutableStateOf("")
 }
 
 /**
@@ -114,6 +116,15 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
     private var backgroundService = false
     private var hiddenVid: String? = null
     private var receiving = false
+
+    // Downloads: a saved copy plays straight from the phone, and watching it can free the space.
+    private var local: java.io.File? = null
+    private var startPos = 0.0
+    private var lastPos = -1.0
+    private var played = 0.0
+    private var reachedEnd = false
+    private var asked = false
+    private var deleteOnClose = false
 
     private val prefs by lazy { getSharedPreferences("foyer", Context.MODE_PRIVATE) }
     private val pipSupported by lazy { packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE) }
@@ -151,6 +162,9 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         item = it
         state.title = name
         state.subScale = cleanSubScale(prefs.getFloat(PREF_SUB_SCALE, 1f))
+        Auth.init(this)
+        Downloads.init(this)
+        local = Downloads.localFile(id)
 
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -165,7 +179,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         hideBars()
 
         try {
-            url = ProxyHost.urlFor(this, it, keepAlive = false)
+            url = local?.absolutePath ?: ProxyHost.urlFor(this, it, keepAlive = false)
             val m = MPVLib.create(this) ?: throw IllegalStateException("libmpv did not start")
             mpv = m
             configure(m)
@@ -181,6 +195,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
             m.observeProperty("sid", MpvFormat.MPV_FORMAT_STRING)
             m.observeProperty("video-params/dw", MpvFormat.MPV_FORMAT_INT64)
             m.observeProperty("video-params/dh", MpvFormat.MPV_FORMAT_INT64)
+            m.observeProperty("eof-reached", MpvFormat.MPV_FORMAT_FLAG)
         } catch (e: Throwable) {
             fallBack(it, e.message)
             return
@@ -216,6 +231,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                     onSubScale = { setSubScale(it) },
                     canPip = pipEnabled(),
                     onPip = { enterPip() },
+                    onAnswerDelete = { delete -> answerDelete(delete) },
                     onExternal = { openExternalAndFinish() },
                     onClose = { finish() },
                     activity = this,
@@ -284,6 +300,8 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         if (prefs.getBoolean(PREF_BACKGROUND, true)) backgroundService = PlaybackService.start(this)
         val saved = prefs.getLong(resumeKey(item!!.id), 0L).toDouble()
         val start = resumeStart(saved, 0.0)
+        startPos = start ?: 0.0
+        lastPos = startPos
         val cmd = if (start != null) {
             arrayOf("loadfile", url, "replace", "-1", "start=${start.toLong()}")
         } else {
@@ -329,6 +347,44 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         state.subScale = s
         live()?.setPropertyDouble("sub-scale", s)
         prefs.edit().putFloat(PREF_SUB_SCALE, s.toFloat()).apply()
+    }
+
+    // ---- Downloads: after watching ----
+
+    private fun watchedThisSession() = watchedEnough(played, startPos, state.pos, state.duration, reachedEnd)
+
+    /** At the end of a downloaded video: remember it was watched, and ask about deleting it if the user wants that. */
+    private fun finishedDownload() {
+        val f = local ?: return
+        val id = item?.id ?: return
+        if (!watchedThisSession()) return
+        Downloads.markWatched(id)
+        if (!asked && AfterWatch.of(prefs.getString(PREF_DL_AFTER, null)) == AfterWatch.Ask) {
+            asked = true
+            state.askDelete = humanBytes(f.length())
+        }
+    }
+
+    private fun answerDelete(delete: Boolean) {
+        state.askDelete = ""
+        if (delete) {
+            deleteOnClose = true
+            finish()
+        }
+    }
+
+    /** Runs after mpv has let go of the file. */
+    private fun afterWatchCleanup() {
+        val f = local ?: return
+        val it = item ?: return
+        val watched = watchedThisSession()
+        if (watched) Downloads.markWatched(it.id)
+        val auto = watched && AfterWatch.of(prefs.getString(PREF_DL_AFTER, null)) == AfterWatch.Delete
+        if (deleteOnClose || auto) {
+            val size = humanBytes(f.length())
+            Downloads.delete(it.id)
+            Toast.makeText(applicationContext, "Deleted the download of ${it.name}, freeing $size", Toast.LENGTH_LONG).show()
+        }
     }
 
     // ---- Picture-in-picture ----
@@ -417,6 +473,10 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         main.post {
             when (property) {
                 "time-pos" -> {
+                    // Count only time that actually played; seeks jump further than this.
+                    val step = value - lastPos
+                    if (lastPos >= 0 && !state.paused && step > 0 && step < 3) played += step
+                    lastPos = value
                     state.pos = value
                     state.buffering = false
                     saveResumeThrottled()
@@ -437,6 +497,10 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                     PlaybackBridge.changed()
                 }
                 "paused-for-cache" -> state.buffering = value
+                "eof-reached" -> if (value) {
+                    reachedEnd = true
+                    finishedDownload()
+                }
             }
         }
     }
@@ -508,7 +572,9 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
 
     private fun fallBack(it: Item, why: String?) {
         Toast.makeText(this, "Foyer's built-in player could not start${if (why.isNullOrBlank()) "" else " ($why)"}. Opening another player app.", Toast.LENGTH_LONG).show()
-        val u = if (url.isNotEmpty()) url.also { runCatching { ProxyHost.keepAlive(this) } } else runCatching { ProxyHost.urlFor(this, it) }.getOrDefault("")
+        // A saved copy that won't play falls back to streaming it, which needs the internet.
+        val u = if (url.isNotEmpty() && local == null) url.also { runCatching { ProxyHost.keepAlive(this) } }
+        else runCatching { ProxyHost.urlFor(this, it) }.getOrDefault("")
         if (u.isEmpty() || !Handoff.open(this, u, it.name)) {
             Toast.makeText(this, "No video player app found. Install VLC, mpv or MX Player.", Toast.LENGTH_LONG).show()
         }
@@ -518,8 +584,9 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
 
     private fun openExternalAndFinish() {
         val it = item ?: return
-        runCatching { ProxyHost.keepAlive(this) }
-        if (Handoff.open(this, url, it.name)) {
+        // Other apps can't read Foyer's saved copy, so they always stream.
+        val u = if (local != null) runCatching { ProxyHost.urlFor(this, it) }.getOrDefault("") else url.also { runCatching { ProxyHost.keepAlive(this) } }
+        if (u.isNotEmpty() && Handoff.open(this, u, it.name)) {
             live()?.setPropertyBoolean("pause", true)
             finish()
         } else {
@@ -597,6 +664,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         runCatching { m.command(arrayOf("stop")) }
         if (surfaceAttached) runCatching { m.detachSurface() }
         runCatching { m.destroy() }
+        runCatching { afterWatchCleanup() }
         focusRequest?.let { r -> getSystemService(AudioManager::class.java)?.abandonAudioFocusRequest(r) }
         focusRequest = null
     }
@@ -636,6 +704,7 @@ private fun PlayerScreen(
     onSubScale: (Double) -> Unit,
     canPip: Boolean,
     onPip: () -> Unit,
+    onAnswerDelete: (Boolean) -> Unit,
     onExternal: () -> Unit,
     onClose: () -> Unit,
     activity: ComponentActivity,
@@ -780,6 +849,21 @@ private fun PlayerScreen(
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(formatTime(if (drag >= 0f) drag.toDouble() else state.pos), color = Paper, fontSize = 12.sp)
                     Text(formatTime(dur), color = Muted, fontSize = 12.sp)
+                }
+            }
+        }
+
+        if (state.askDelete.isNotEmpty() && !state.inPip && state.error.isEmpty()) {
+            Column(
+                Modifier.align(Alignment.Center).widthIn(max = 420.dp).clip(RoundedCornerShape(14.dp)).background(PanelC).padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text("Finished. Delete the download to free ${state.askDelete}?", color = Paper, fontSize = 15.sp, textAlign = TextAlign.Center)
+                Text("It stays in your Drive.", color = Muted, fontSize = 12.sp)
+                Spacer(Modifier.height(14.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(onClick = { onAnswerDelete(true) }, colors = ButtonDefaults.buttonColors(containerColor = Amber, contentColor = Ink)) { Text("Delete") }
+                    TextButton(onClick = { onAnswerDelete(false) }) { Text("Keep", color = Muted) }
                 }
             }
         }

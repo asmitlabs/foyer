@@ -98,6 +98,11 @@ object Auth {
         }
     }
 
+    /** Makes the next [token] call fetch a new access token, after Google refused the current one. */
+    fun invalidate() {
+        state?.needsTokenRefresh = true
+    }
+
     fun signOut() {
         state = null
         email = ""

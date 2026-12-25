@@ -16,6 +16,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Auth.init(this)
+        Downloads.init(this)
+        Downloads.resumeQueue(this)
         enableEdgeToEdge()
         setContent {
             val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->

@@ -96,8 +96,9 @@ fun FoyerApp(vm: Vm, onSignIn: () -> Unit) {
         Surface(Modifier.fillMaxSize(), color = Ink) {
             when (vm.stage) {
                 Stage.SignedOut -> SignInScreen(vm, onSignIn)
-                Stage.Ready -> LibraryScreen(vm)
+                Stage.Ready -> if (vm.showDownloads) DownloadsScreen(vm) else LibraryScreen(vm)
             }
+            if (vm.stage == Stage.Ready) DownloadDialogs(vm)
         }
     }
 }
@@ -175,6 +176,8 @@ fun LibraryScreen(vm: Vm) {
             }
             if (vm.loading) CircularProgressIndicator(Modifier.size(20.dp), color = Amber, strokeWidth = 2.dp)
             TextButton(onClick = { vm.load() }) { Text("Refresh", color = Muted) }
+            val active = Downloads.list.count { it.owner == Auth.email && it.status.pending }
+            TextButton(onClick = { vm.showDownloads = true }) { Text(if (active > 0) "Downloads ($active)" else "Downloads", color = if (active > 0) Amber else Muted) }
             Menu(vm)
         }
 
@@ -250,7 +253,10 @@ private fun Menu(vm: Vm) {
                     onClick = { vm.useBackgroundPlay(!vm.backgroundPlay); open = false },
                 )
             }
-            DropdownMenuItem(text = { Text("Sign out") }, onClick = { open = false; vm.signOut() })
+            DropdownMenuItem(text = { Text("Sign out") }, onClick = {
+                open = false
+                if (Downloads.mine().isNotEmpty()) vm.askSignOut = true else vm.signOut()
+            })
         }
     }
 }
@@ -266,6 +272,7 @@ private fun ItemMenu(vm: Vm, it: Item, expanded: Boolean, onDismiss: () -> Unit)
                 } else {
                     DropdownMenuItem(text = { Text("Use as a library") }, onClick = { onDismiss(); vm.addLibrary(it) })
                 }
+                DropdownMenuItem(text = { Text("Download videos in this folder") }, onClick = { onDismiss(); vm.askDownloadFolder(it) })
             }
         } else if (it.isVideo) {
             DropdownMenuItem(text = { Text(if (vm.builtIn) "Play" else "Play in another app") }, onClick = { onDismiss(); vm.play(it) })
@@ -273,6 +280,15 @@ private fun ItemMenu(vm: Vm, it: Item, expanded: Boolean, onDismiss: () -> Unit)
                 text = { Text(if (vm.builtIn) "Play in another app" else "Play in Foyer") },
                 onClick = { onDismiss(); if (vm.builtIn) vm.playExternal(it) else vm.playBuiltIn(it) },
             )
+            val d = Downloads.list.firstOrNull { x -> x.id == it.id && x.owner == Auth.email }
+            when {
+                d == null || d.status == DlStatus.Failed -> DropdownMenuItem(
+                    text = { Text(if (it.size > 0) "Download (${humanBytes(it.size)})" else "Download") },
+                    onClick = { onDismiss(); vm.askDownload(it) },
+                )
+                d.status == DlStatus.Done -> DropdownMenuItem(text = { Text("Delete download") }, onClick = { onDismiss(); vm.deleteAsk = listOf(d) })
+                else -> DropdownMenuItem(text = { Text("${d.status.label}: see Downloads") }, onClick = { onDismiss(); vm.showDownloads = true })
+            }
         }
     }
 }
@@ -312,7 +328,8 @@ private fun ListRow(vm: Vm, it: Item, atHome: Boolean) {
             Text(if (it.isDir) "\uD83D\uDCC1" else if (it.isVideo) "\u25B6" else "\u2022", color = if (it.isDir || it.isVideo) Amber else Dim, modifier = Modifier.padding(end = 12.dp))
             Column(Modifier.weight(1f)) {
                 Text(it.name, fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                val sub = if (atHome) it.section else if (it.isDir) "" else humanSize(it.size)
+                val saved = !it.isDir && Downloads.list.any { d -> d.id == it.id && d.owner == Auth.email && d.status == DlStatus.Done }
+                val sub = if (atHome) it.section else if (it.isDir) "" else listOf(humanSize(it.size), if (saved) "Downloaded" else "").filter { s -> s.isNotEmpty() }.joinToString(" \u00B7 ")
                 if (sub.isNotEmpty()) Text(sub, color = Muted, fontSize = 12.sp)
             }
         }
@@ -320,10 +337,4 @@ private fun ListRow(vm: Vm, it: Item, atHome: Boolean) {
     }
 }
 
-private fun humanSize(b: Long): String = when {
-    b < 0 -> ""
-    b >= 1_073_741_824 -> "%.2f GB".format(b / 1_073_741_824.0)
-    b >= 1_048_576 -> "%.1f MB".format(b / 1_048_576.0)
-    b >= 1024 -> "${b / 1024} KB"
-    else -> "$b B"
-}
+private fun humanSize(b: Long): String = humanBytes(b)

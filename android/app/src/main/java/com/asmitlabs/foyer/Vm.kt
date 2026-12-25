@@ -37,6 +37,15 @@ class Vm(app: Application) : AndroidViewModel(app) {
     var pip by mutableStateOf(prefs.getBoolean(PREF_PIP, true))
     var backgroundPlay by mutableStateOf(prefs.getBoolean(PREF_BACKGROUND, true))
 
+    // Downloads
+    var showDownloads by mutableStateOf(false)
+    var plan by mutableStateOf<DlPlan?>(null)
+    var planTitle by mutableStateOf("")
+    var deleteAsk by mutableStateOf<List<Dl>>(emptyList())
+    var askSignOut by mutableStateOf(false)
+    var wifiOnly by mutableStateOf(prefs.getBoolean(PREF_DL_WIFI_ONLY, true))
+    var afterWatch by mutableStateOf(AfterWatch.of(prefs.getString(PREF_DL_AFTER, null)))
+
     val metas = mutableStateMapOf<String, Meta>()
     private val asked = HashSet<String>()
     private val gate = Semaphore(3)
@@ -46,6 +55,7 @@ class Vm(app: Application) : AndroidViewModel(app) {
     val hasTmdb: Boolean get() = BuildConfig.TMDB_KEY.isNotEmpty()
 
     init {
+        Downloads.init(app)
         if (stage == Stage.Ready) load()
     }
 
@@ -72,7 +82,12 @@ class Vm(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun signOut() {
+    /** [deleteDownloads] removes this account's downloads; otherwise they stay, paused, for when it signs in again. */
+    fun signOut(deleteDownloads: Boolean = false) {
+        askSignOut = false
+        val owner = Auth.email
+        if (deleteDownloads) Downloads.deleteAllOf(owner) else Downloads.pauseAllOf(owner)
+        showDownloads = false
         Auth.signOut()
         ProxyHost.stop()
         path.clear()
@@ -95,7 +110,8 @@ class Vm(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 if (k == key) {
                     items = emptyList()
-                    loadError = e.message ?: "Could not load this folder"
+                    val msg = e.message ?: "Could not load this folder"
+                    loadError = if (Downloads.mine().any { it.status == DlStatus.Done }) "$msg. Your downloads still play offline: tap Downloads." else msg
                 }
             } finally {
                 if (k == key) loading = false
@@ -198,4 +214,52 @@ class Vm(app: Application) : AndroidViewModel(app) {
         backgroundPlay = on
         prefs.edit().putBoolean(PREF_BACKGROUND, on).apply()
     }
+
+    // ---- Downloads ----
+
+    /** Shows what downloading [item] takes before anything starts. */
+    fun askDownload(item: Item) {
+        planTitle = item.name
+        plan = Downloads.plan(listOf(item))
+    }
+
+    /** The videos directly inside [folder] (a season, say), with their total size, before anything starts. */
+    fun askDownloadFolder(folder: Item) {
+        note = "Checking ${folder.name}..."
+        viewModelScope.launch {
+            try {
+                val kids = Drive.children(Auth.token(), folder.id)
+                planTitle = folder.name
+                plan = Downloads.plan(kids)
+                note = ""
+            } catch (e: Exception) {
+                note = e.message ?: "Could not read this folder"
+            }
+        }
+    }
+
+    fun confirmDownload(items: List<Item>) {
+        plan = null
+        if (items.isEmpty()) return
+        Downloads.enqueue(getApplication(), items)
+        note = if (items.size == 1) "Downloading ${items[0].name}" else "Downloading ${items.size} videos"
+    }
+
+    fun confirmDelete() {
+        deleteAsk.forEach { Downloads.delete(it.id) }
+        deleteAsk = emptyList()
+    }
+
+    fun setWifiOnly(on: Boolean) {
+        wifiOnly = on
+        prefs.edit().putBoolean(PREF_DL_WIFI_ONLY, on).apply()
+        Downloads.resumeQueue(getApplication())
+    }
+
+    fun setAfterWatch(a: AfterWatch) {
+        afterWatch = a
+        prefs.edit().putString(PREF_DL_AFTER, a.key).apply()
+    }
+
+    fun playDownload(d: Dl) = playBuiltIn(Item(d.id, d.name, "video/*", d.size, ""))
 }
