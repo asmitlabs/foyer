@@ -180,6 +180,9 @@ struct App {
     egui_ctx: egui::Context,
     player: Option<player::Player>,
     player_item: Option<drive::Item>,
+    /// The videos of the folder being played from, in episode order, and which one is playing.
+    playlist: Vec<drive::Item>,
+    playlist_pos: usize,
     closing: Option<player::Player>,
     // posters
     has_tmdb: bool,
@@ -252,6 +255,8 @@ impl App {
             egui_ctx: cc.egui_ctx.clone(),
             player: None,
             player_item: None,
+            playlist: vec![],
+            playlist_pos: 0,
             closing: None,
             has_tmdb,
             req_tx,
@@ -399,6 +404,7 @@ impl App {
                 Ok(p) => {
                     self.player = Some(p);
                     self.player_item = Some(item.clone());
+                    self.build_playlist(item);
                     self.note.clear();
                     return;
                 }
@@ -410,6 +416,45 @@ impl App {
             }
         }
         self.launch(&pname, &exe, &url, &item.name);
+    }
+
+    /// Collects the videos next to `item` (same folder) so the player can go to the previous / next episode.
+    fn build_playlist(&mut self, item: &drive::Item) {
+        let mut list: Vec<drive::Item> = self.cache.get(&self.cur_key()).cloned().unwrap_or_default().into_iter().filter(|i| i.is_video()).collect();
+        list.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+        self.playlist_pos = list.iter().position(|i| i.id == item.id).unwrap_or(0);
+        self.playlist = list;
+        self.update_step_flags();
+    }
+
+    fn update_step_flags(&mut self) {
+        let (prev, next) = (self.playlist_pos > 0, self.playlist_pos + 1 < self.playlist.len());
+        if let Some(p) = self.player.as_mut() {
+            p.has_prev = prev;
+            p.has_next = next;
+        }
+    }
+
+    /// Plays the previous (-1) or next (+1) video of the folder inside the running player.
+    fn step_player(&mut self, delta: i32) {
+        let to = self.playlist_pos as i64 + delta as i64;
+        if to < 0 || to as usize >= self.playlist.len() {
+            return;
+        }
+        let item = self.playlist[to as usize].clone();
+        let url = self.proxy.as_ref().map(|p| p.url(&item.id, &item.name)).unwrap_or_default();
+        let ok = match self.player.as_mut() {
+            Some(p) => p.switch_to(&url, &item.name),
+            None => return,
+        };
+        match ok {
+            Ok(()) => {
+                self.playlist_pos = to as usize;
+                self.player_item = Some(item);
+                self.update_step_flags();
+            }
+            Err(e) => self.note = e,
+        }
     }
 
     /// Opens an item in the first external player (mpv unless another one is chosen as the default).
@@ -871,6 +916,7 @@ impl eframe::App for App {
                 player::Action::None => {}
                 player::Action::Close => self.end_player(&ctx, None),
                 player::Action::External(m) => self.end_player(&ctx, Some(m)),
+                player::Action::Step(d) => self.step_player(d),
             }
             return;
         }
@@ -880,6 +926,34 @@ impl eframe::App for App {
             Stage::Ready => self.view_library(ui, &ctx),
         }
     }
+}
+
+/// Orders names the way people do: "Episode 2" before "Episode 10".
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    fn chunks(s: &str) -> Vec<(bool, String)> {
+        let mut out: Vec<(bool, String)> = vec![];
+        for c in s.to_lowercase().chars() {
+            let d = c.is_ascii_digit();
+            match out.last_mut() {
+                Some((kind, text)) if *kind == d => text.push(c),
+                _ => out.push((d, c.to_string())),
+            }
+        }
+        out
+    }
+    let (x, y) = (chunks(a), chunks(b));
+    for (p, q) in x.iter().zip(y.iter()) {
+        let o = if p.0 && q.0 {
+            let (pn, qn) = (p.1.trim_start_matches('0'), q.1.trim_start_matches('0'));
+            pn.len().cmp(&qn.len()).then_with(|| pn.cmp(qn))
+        } else {
+            p.1.cmp(&q.1)
+        };
+        if o != std::cmp::Ordering::Equal {
+            return o;
+        }
+    }
+    x.len().cmp(&y.len())
 }
 
 fn apply_theme(ctx: &egui::Context) {
@@ -954,4 +1028,16 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native("Foyer", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::natural_cmp;
+
+    #[test]
+    fn episodes_sort_in_order() {
+        let mut v = vec!["Show S01E10.mkv", "Show S01E2.mkv", "show s01e01.mkv", "Show S01E02b.mkv"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, vec!["show s01e01.mkv", "Show S01E2.mkv", "Show S01E02b.mkv", "Show S01E10.mkv"]);
+    }
 }

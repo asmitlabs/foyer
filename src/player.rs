@@ -218,6 +218,8 @@ pub enum Action {
     Close,
     /// Leave the player and open the video in the external player instead. The text explains why (may be empty).
     External(String),
+    /// Play the next (+1) or previous (-1) video of the folder.
+    Step(i32),
 }
 
 pub struct Player {
@@ -242,6 +244,11 @@ pub struct Player {
     last_active: Instant,
     seek_drag: Option<f64>,
     closing: bool,
+    /// Set by the app: whether there is a video before / after this one in the folder.
+    pub has_prev: bool,
+    pub has_next: bool,
+    ended: bool,
+    want_step: i32,
 }
 
 impl Player {
@@ -305,7 +312,29 @@ impl Player {
             last_active: Instant::now(),
             seek_drag: None,
             closing: false,
+            has_prev: false,
+            has_next: false,
+            ended: false,
+            want_step: 0,
         })
+    }
+
+    /// Switches to another video in the same mpv instance (no window or player restart).
+    pub fn switch_to(&mut self, url: &str, title: &str) -> Result<(), String> {
+        self.api.command(self.h, &["loadfile", url, "replace"]).map_err(|e| format!("mpv could not open the video: {}", e))?;
+        self.title = title.to_string();
+        self.pos = 0.0;
+        self.dur = 0.0;
+        self.paused = false;
+        self.buffering = false;
+        self.loaded = false;
+        self.err = None;
+        self.audio.clear();
+        self.subs.clear();
+        self.ended = false;
+        self.want_step = 0;
+        self.last_active = Instant::now();
+        Ok(())
     }
 
     pub fn volume(&self) -> f64 {
@@ -337,6 +366,9 @@ impl Player {
                 mpvlib::EVENT_END_FILE => {
                     if !data.is_null() {
                         let e = unsafe { &*(data as *const mpvlib::EventEndFile) };
+                        if e.reason == mpvlib::END_REASON_EOF {
+                            self.ended = true;
+                        }
                         if e.reason == mpvlib::END_REASON_ERROR {
                             let mut m = self.api.err(e.error);
                             if !self.last_log.is_empty() {
@@ -514,10 +546,27 @@ impl Player {
         if mute {
             self.toggle_mute();
         }
-        let (smaller, larger) = ctx.input_mut(|i| {
+        let (smaller, larger, prev_key, next_key) = ctx.input_mut(|i| {
             use egui::{Key, Modifiers};
-            (i.consume_key(Modifiers::NONE, Key::OpenBracket), i.consume_key(Modifiers::NONE, Key::CloseBracket))
+            (
+                i.consume_key(Modifiers::NONE, Key::OpenBracket),
+                i.consume_key(Modifiers::NONE, Key::CloseBracket),
+                i.consume_key(Modifiers::NONE, Key::P) || i.consume_key(Modifiers::NONE, Key::PageUp),
+                i.consume_key(Modifiers::NONE, Key::N) || i.consume_key(Modifiers::NONE, Key::PageDown),
+            )
         });
+        if prev_key && self.has_prev {
+            self.want_step = -1;
+        }
+        if next_key && self.has_next {
+            self.want_step = 1;
+        }
+        if self.ended {
+            self.ended = false;
+            if self.has_next {
+                self.want_step = 1;
+            }
+        }
         if smaller {
             self.change_sub_scale(-0.1);
         }
@@ -531,7 +580,7 @@ impl Player {
             self.set_fullscreen(&ctx, false);
         }
         let moved = ctx.input(|i| i.pointer.delta().length_sq() > 0.0 || i.pointer.any_down());
-        if moved || space || left || right || up || down || mute || full || esc || smaller || larger {
+        if moved || space || left || right || up || down || mute || full || esc || smaller || larger || prev_key || next_key {
             self.last_active = Instant::now();
         }
 
@@ -604,6 +653,10 @@ impl Player {
             }
         });
         ctx.request_repaint_after(Duration::from_millis(100));
+        if matches!(action, Action::None) && self.want_step != 0 {
+            action = Action::Step(self.want_step);
+            self.want_step = 0;
+        }
         action
     }
 
@@ -651,6 +704,12 @@ impl Player {
             let b = egui::Button::new(egui::RichText::new(label).color(INK).strong()).fill(AMBER).min_size(egui::vec2(72.0, 28.0));
             if ui.add(b).clicked() {
                 self.toggle_pause();
+            }
+            if ui.add_enabled(self.has_prev, egui::Button::new("|< Prev")).on_hover_text("Previous episode (P or Page Up)").clicked() {
+                self.want_step = -1;
+            }
+            if ui.add_enabled(self.has_next, egui::Button::new("Next >|")).on_hover_text("Next episode (N or Page Down)").clicked() {
+                self.want_step = 1;
             }
             if ui.button("-5s").clicked() {
                 self.seek_rel(-5.0);
