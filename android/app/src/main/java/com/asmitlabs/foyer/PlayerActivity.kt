@@ -80,6 +80,7 @@ import dev.jdtech.mpv.MPVLib.MpvEvent
 import dev.jdtech.mpv.MPVLib.MpvFormat
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 /** Observable state shown by the player controls. Only written on the main thread. */
 class PlayerState {
@@ -139,6 +140,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
     // Next episode: the folder's videos, loaded once in the background.
     private var folder = ""
     private var siblings: List<Item>? = null
+    private var langApplied = false
     private var next: Item? = null
     private val countdown = object : Runnable {
         override fun run() {
@@ -327,6 +329,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
 
     private fun startPlayback(m: MPVLib) {
         requestAudioFocus()
+        langApplied = false
         if (!backgroundService && prefs.getBoolean(PREF_BACKGROUND, true)) backgroundService = PlaybackService.start(this)
         val saved = prefs.getLong(resumeKey(item!!.id), 0L).toDouble()
         val start = resumeStart(saved, 0.0)
@@ -362,11 +365,40 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
 
     private fun setAudio(id: Int) {
         live()?.setPropertyString("aid", id.toString())
+        rememberLanguage("audio", state.tracks.firstOrNull { it.kind == TrackKind.Audio && it.id == id }?.lang)
     }
 
     /** id 0 turns subtitles off. */
     private fun setSub(id: Int) {
         live()?.setPropertyString("sid", if (id == 0) "no" else id.toString())
+        rememberLanguage("sub", if (id == 0) "off" else state.tracks.firstOrNull { it.kind == TrackKind.Sub && it.id == id }?.lang)
+    }
+
+    // ---- Audio and subtitle languages, remembered per folder (a show's season) ----
+
+    private fun rememberLanguage(kind: String, lang: String?) {
+        if (folder.isEmpty() || lang.isNullOrBlank()) return
+        val j = runCatching { JSONObject(prefs.getString(langKey(folder), null) ?: "{}") }.getOrDefault(JSONObject())
+        j.put(kind, lang)
+        prefs.edit().putString(langKey(folder), j.toString()).apply()
+    }
+
+    /** On each new file: pick the audio and subtitle languages chosen earlier in this folder, when the file has them. */
+    private fun applyLanguages() {
+        // Wait until mpv has listed the file's tracks.
+        if (langApplied || folder.isEmpty() || state.tracks.isEmpty()) return
+        langApplied = true
+        val m = live() ?: return
+        val j = prefs.getString(langKey(folder), null)?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return
+        val tracks = state.tracks
+        pickTrack(tracks, TrackKind.Audio, j.optString("audio"))?.let { id ->
+            if (tracks.none { it.kind == TrackKind.Audio && it.id == id && it.selected }) m.setPropertyString("aid", id.toString())
+        }
+        when (val sub = j.optString("sub")) {
+            "" -> {}
+            "off" -> m.setPropertyString("sid", "no")
+            else -> pickTrack(tracks, TrackKind.Sub, sub)?.let { id -> m.setPropertyString("sid", id.toString()) }
+        }
     }
 
     private fun setSpeed(s: Double) {
@@ -543,7 +575,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
     // ---- Events from mpv. These arrive on mpv's own thread, so hop to main. ----
 
     override fun event(eventId: Int) {
-        if (eventId == MpvEvent.MPV_EVENT_FILE_LOADED) main.post { refreshTracks(); applyHdr() }
+        if (eventId == MpvEvent.MPV_EVENT_FILE_LOADED) main.post { refreshTracks(); applyHdr(); applyLanguages() }
     }
 
     private var hdrDisplay = DisplayHdr.NONE
@@ -666,6 +698,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         val m = live() ?: return
         val count = m.getPropertyInt("track-list/count") ?: return
         state.tracks = parseTracks(count) { m.getPropertyString(it) }
+        applyLanguages()
     }
 
     // ---- Resume position ----
