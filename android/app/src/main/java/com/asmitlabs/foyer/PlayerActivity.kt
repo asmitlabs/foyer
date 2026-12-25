@@ -118,6 +118,10 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         if (Build.VERSION.SDK_INT >= 28) {
             window.attributes.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
+        hdrDisplay = detectDisplayHdr()
+        if (Build.VERSION.SDK_INT >= 26 && hdrDisplay.any) {
+            window.colorMode = ActivityInfo.COLOR_MODE_HDR
+        }
         hideBars()
 
         try {
@@ -162,7 +166,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
     private fun configure(m: MPVLib) {
         // Our own stream URLs carry a one-off local token, so keep mpv's logs quiet.
         m.requestLogMessages("warn")
-        m.setOptionString("vo", "gpu")
+        for ((k, v) in baseHdrOptions(hdrDisplay)) m.setOptionString(k, v)
         m.setOptionString("gpu-context", "android")
         m.setOptionString("opengl-es", "yes")
         m.setOptionString("hwdec", "mediacodec,mediacodec-copy")
@@ -191,7 +195,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
             m.attachSurface(holder.surface)
             surfaceAttached = true
             m.setOptionString("force-window", "yes")
-            m.setPropertyString("vo", "gpu")
+            m.setPropertyString("vo", if (hdrDisplay.any) "gpu-next" else "gpu")
             if (!started) {
                 started = true
                 startPlayback(m)
@@ -261,7 +265,34 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
     // ---- Events from mpv. These arrive on mpv's own thread, so hop to main. ----
 
     override fun event(eventId: Int) {
-        if (eventId == MpvEvent.MPV_EVENT_FILE_LOADED) main.post { refreshTracks() }
+        if (eventId == MpvEvent.MPV_EVENT_FILE_LOADED) main.post { refreshTracks(); applyHdr() }
+    }
+
+    private var hdrDisplay = DisplayHdr.NONE
+
+    @Suppress("DEPRECATION")
+    private fun detectDisplayHdr(): DisplayHdr {
+        if (Build.VERSION.SDK_INT < 26) return DisplayHdr.NONE
+        return runCatching {
+            val d = if (Build.VERSION.SDK_INT >= 30) display else windowManager.defaultDisplay
+            if (d == null || !d.isHdr) return DisplayHdr.NONE
+            val types = if (Build.VERSION.SDK_INT >= 34) d.mode.supportedHdrTypes
+            else d.hdrCapabilities?.supportedHdrTypes ?: IntArray(0)
+            DisplayHdr(
+                hdr10 = android.view.Display.HdrCapabilities.HDR_TYPE_HDR10 in types,
+                hlg = android.view.Display.HdrCapabilities.HDR_TYPE_HLG in types,
+                dolbyVision = android.view.Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION in types,
+                hdr10Plus = android.view.Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS in types,
+            )
+        }.getOrDefault(DisplayHdr.NONE)
+    }
+
+    /** Pick passthrough or SDR tone-mapping from the loaded video's colour parameters. */
+    private fun applyHdr() {
+        val m = live() ?: return
+        val video = classifyVideo(m.getPropertyString("video-params/primaries"), m.getPropertyString("video-params/gamma"))
+        val decision = decideHdr(hdrDisplay, video)
+        for ((k, v) in decision.options) runCatching { m.setPropertyString(k, v) }
     }
 
     override fun eventEndFile(reason: Int, error: Int) {
