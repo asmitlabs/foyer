@@ -47,6 +47,9 @@ class Vm(app: Application) : AndroidViewModel(app) {
     var wifiOnly by mutableStateOf(prefs.getBoolean(PREF_DL_WIFI_ONLY, true))
     var afterWatch by mutableStateOf(AfterWatch.of(prefs.getString(PREF_DL_AFTER, null)))
 
+    /** Videos left part-way through, newest first. */
+    var continueWatching by mutableStateOf<List<Resume>>(emptyList())
+
     val metas = mutableStateMapOf<String, Meta>()
     private val asked = HashSet<String>()
     private val gate = Semaphore(3)
@@ -57,6 +60,7 @@ class Vm(app: Application) : AndroidViewModel(app) {
 
     init {
         Downloads.init(app)
+        refreshContinue()
         if (stage == Stage.Ready) load()
     }
 
@@ -77,6 +81,7 @@ class Vm(app: Application) : AndroidViewModel(app) {
             error = ""
             stage = Stage.Ready
             path.clear()
+            refreshContinue()
             load()
         } else {
             error = message
@@ -89,6 +94,7 @@ class Vm(app: Application) : AndroidViewModel(app) {
         val owner = Auth.email
         if (deleteDownloads) Downloads.deleteAllOf(owner) else Downloads.pauseAllOf(owner)
         showDownloads = false
+        continueWatching = emptyList()
         Auth.signOut()
         ProxyHost.stop()
         path.clear()
@@ -266,6 +272,18 @@ class Vm(app: Application) : AndroidViewModel(app) {
     }
 
     fun playDownload(d: Dl) = playBuiltIn(Item(d.id, d.name, "video/*", d.size, ""), d.folder)
+
+    fun refreshContinue() {
+        continueWatching = Watching.list(prefs, Auth.email)
+    }
+
+    fun playResume(r: Resume) = playBuiltIn(Item(r.id, r.name, "video/*", r.size, ""), r.folder)
+
+    /** Takes a video off the row; its resume position stays. */
+    fun forget(r: Resume) {
+        Watching.remove(prefs, r.id)
+        refreshContinue()
+    }
 
     /** The folder being browsed, or "" at home. */
     fun currentFolder(): String = path.lastOrNull()?.first.orEmpty()

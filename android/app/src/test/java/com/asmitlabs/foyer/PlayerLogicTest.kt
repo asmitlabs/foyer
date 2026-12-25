@@ -89,4 +89,10 @@ class PlayerLogicTest {
         assertEquals(238 to 100, pipAspect(3840, 1200)) // 3.2:1 is wider than Android allows
         assertEquals(100 to 238, pipAspect(400, 2000))
     }
+
+    @Test fun timeLeft() {
+        assertEquals("23 min left", timeLeftLabel(1220, 2600))
+        assertEquals("Less than a minute left", timeLeftLabel(2570, 2600))
+        assertEquals("Stopped at 12:00", timeLeftLabel(720, 0))
+    }
 }

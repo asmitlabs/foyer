@@ -682,13 +682,22 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         val it = item ?: return
         if (!started || state.duration <= 0.0) return
         val e = prefs.edit()
-        if (state.pos < 10.0 || shouldClearResume(state.pos, state.duration)) e.remove(resumeKey(it.id))
-        else e.putLong(resumeKey(it.id), state.pos.toLong())
+        if (state.pos < 10.0 || shouldClearResume(state.pos, state.duration)) {
+            e.remove(resumeKey(it.id))
+            Watching.remove(prefs, it.id)
+        } else {
+            e.putLong(resumeKey(it.id), state.pos.toLong())
+            val size = local?.length() ?: it.size
+            Watching.save(prefs, Resume(it.id, it.name, size, folder, Auth.email, state.pos.toLong(), state.duration.toLong(), System.currentTimeMillis()))
+        }
         e.apply()
     }
 
     private fun clearResume() {
-        item?.let { prefs.edit().remove(resumeKey(it.id)).apply() }
+        item?.let {
+            prefs.edit().remove(resumeKey(it.id)).apply()
+            Watching.remove(prefs, it.id)
+        }
     }
 
     // ---- Audio focus: be polite to other apps and calls ----

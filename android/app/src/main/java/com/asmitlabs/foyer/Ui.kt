@@ -203,10 +203,11 @@ fun LibraryScreen(vm: Vm) {
                 }
             } else {
                 LazyColumn(contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 4.dp)) {
+                    if (at_home) items(vm.continueWatching, key = { "cw:" + it.id }) { r -> ContinueRow(vm, r) }
                     items(shown, key = { it.id }) { it -> ListRow(vm, it, at_home) }
                 }
             }
-            if (shown.isEmpty() && !vm.loading && vm.loadError.isEmpty()) {
+            if (shown.isEmpty() && !vm.loading && vm.loadError.isEmpty() && !(at_home && vm.continueWatching.isNotEmpty())) {
                 Text(
                     if (at_home) "Nothing here yet. Long-press a folder and choose \"Use as a library\", or ask a friend to share a folder with your Google account." else "(empty)",
                     color = Muted, modifier = Modifier.padding(20.dp), fontSize = 14.sp,
@@ -334,6 +335,29 @@ private fun ListRow(vm: Vm, it: Item, atHome: Boolean) {
             }
         }
         ItemMenu(vm, it, menu) { menu = false }
+    }
+}
+
+@Composable
+private fun ContinueRow(vm: Vm, r: Resume) {
+    var menu by remember { mutableStateOf(false) }
+    Box {
+        Row(
+            Modifier.fillMaxWidth()
+                .combinedClickable(onClick = { vm.playResume(r) }, onLongClick = { menu = true })
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("\u25B6", color = Amber, modifier = Modifier.padding(end = 12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(r.name, fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text("Continue watching \u00B7 ${timeLeftLabel(r.pos, r.duration)}", color = Amber, fontSize = 12.sp)
+            }
+        }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            DropdownMenuItem(text = { Text("Resume") }, onClick = { menu = false; vm.playResume(r) })
+            DropdownMenuItem(text = { Text("Remove from Continue watching") }, onClick = { menu = false; vm.forget(r) })
+        }
     }
 }
 

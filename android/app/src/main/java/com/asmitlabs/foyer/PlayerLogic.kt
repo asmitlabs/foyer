@@ -149,3 +149,10 @@ fun pipAspect(width: Long, height: Long): Pair<Int, Int>? {
         else -> width.toInt() to height.toInt()
     }
 }
+
+/** "23 min left" for the Continue watching row, or the position when the length is unknown. */
+fun timeLeftLabel(pos: Long, duration: Long): String {
+    if (duration <= 0) return "Stopped at ${formatTime(pos.toDouble())}"
+    val left = maxOf(duration - pos, 0L)
+    return if (left < 60) "Less than a minute left" else "${(left + 30) / 60} min left"
+}

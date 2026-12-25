@@ -13,6 +13,12 @@ import androidx.activity.enableEdgeToEdge
 class MainActivity : ComponentActivity() {
     private val vm: Vm by viewModels()
 
+    override fun onResume() {
+        super.onResume()
+        // Back from the player: show where you stopped.
+        vm.refreshContinue()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Auth.init(this)
