@@ -26,7 +26,9 @@ Foyer's SDR player draws video with libmpv's *render API* into Foyer's own OpenG
     player, in the same window. Everything else stays in the SDR player unchanged.
   * **Always**: every video opens in the HDR player (on an SDR display mpv tone-maps).
   * **Off**: never.
-* The whole folder is queued in mpv's playlist, so next / previous episode and auto-advance work. Resume positions
+* The whole folder is queued in mpv's playlist, so next / previous episode work, and at the end of an episode a
+  five-second "Next episode in" countdown (Play now / Cancel) starts the next one, as in the SDR player (`keep-open=always`
+  keeps the last frame up meanwhile). Resume positions
   and watched marks are saved for each episode, as in the SDR player. Volume and subtitle size are saved when it
   closes.
 * If the HDR player cannot start (options rejected, or no video output within 20 s of opening a video), Foyer falls

@@ -92,6 +92,9 @@ pub fn track_label(t: &Track) -> String {
     s
 }
 
+/// How long the "Next episode in" countdown runs at the end of an episode.
+const UP_NEXT: Duration = Duration::from_secs(5);
+
 const SUB_SCALE_MIN: f64 = 0.3;
 const SUB_SCALE_MAX: f64 = 4.0;
 
@@ -291,6 +294,8 @@ pub struct Player {
     pub can_find: bool,
     pub find: Option<crate::subs::FindState>,
     want: Option<Action>,
+    /// When the episode ended and the next one is about to start (the countdown on screen).
+    up_next: Option<Instant>,
 }
 
 impl Player {
@@ -375,6 +380,7 @@ impl Player {
             can_find: false,
             find: None,
             want: None,
+            up_next: None,
         })
     }
 
@@ -409,6 +415,7 @@ impl Player {
         self.audio.clear();
         self.subs.clear();
         self.ended = false;
+        self.up_next = None;
         self.want_step = 0;
         self.hdr_checked = false;
         self.want_hdr = None;
@@ -699,6 +706,12 @@ impl Player {
         if self.ended {
             self.ended = false;
             if self.has_next {
+                self.up_next = Some(Instant::now());
+            }
+        }
+        if let Some(t) = self.up_next {
+            if t.elapsed() >= UP_NEXT {
+                self.up_next = None;
                 self.want_step = 1;
             }
         }
@@ -740,6 +753,7 @@ impl Player {
                 || over_bars
                 || self.last_active.elapsed() < Duration::from_secs(3)
                 || self.find.as_ref().map(|f| f.open).unwrap_or(false)
+                || self.up_next.is_some()
                 || egui::Popup::is_any_open(&ctx);
             if !controls {
                 ctx.set_cursor_icon(egui::CursorIcon::None);
@@ -774,6 +788,24 @@ impl Player {
                 painter.rect_filled(bottom, 0.0, egui::Color32::from_black_alpha(170));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(bottom.shrink2(egui::vec2(16.0, 10.0))), |ui| {
                     self.controls_ui(ui, &ctx);
+                });
+            }
+
+            if let Some(t) = self.up_next {
+                let left = UP_NEXT.saturating_sub(t.elapsed()).as_secs_f32().ceil() as u32;
+                let r = egui::Rect::from_min_size(egui::pos2(rect.right() - 336.0, rect.bottom() - 112.0 - 92.0), egui::vec2(320.0, 84.0));
+                painter.rect_filled(r, 8.0, INK.gamma_multiply(0.95));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(r.shrink(14.0)), |ui| {
+                    ui.label(egui::RichText::new(format!("Next episode in {}", left)).color(PAPER).strong().size(15.0));
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(egui::RichText::new("Play now").color(INK).strong()).fill(AMBER)).clicked() {
+                            self.up_next = None;
+                            self.want_step = 1;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.up_next = None;
+                        }
+                    });
                 });
             }
 

@@ -117,6 +117,8 @@ pub fn hdr_options(display_hdr: bool, embed: Option<&Embed>) -> Vec<Opt> {
             v.push(opt("load-scripts", "no", false));
             v.push(opt("scripts", &e.script, false));
             v.push(opt("cursor-autohide", "3000", false));
+            // Stay on the last frame at the end of each episode: the controls count down to the next one.
+            v.push(opt("keep-open", "always", false));
             if !e.fonts_dir.is_empty() {
                 v.push(opt("osd-fonts-dir", &e.fonts_dir, false));
                 v.push(opt("osd-font", "Space Grotesk", false));
@@ -643,6 +645,7 @@ fn run(api: &'static Api, h: Handle, tx: Sender<HdrMsg>, ctx: egui::Context, sto
     let mut last_poll = Instant::now() - Duration::from_secs(1);
     let mut labels = (String::from("-"), String::from("-"));
     let mut playing: i64 = -1;
+    let mut eof_marked: i64 = -1;
     let mut info = crate::mediainfo::Info::default();
     let mut info_at = Instant::now();
     let wake = |c: &egui::Context| c.request_repaint();
@@ -708,7 +711,8 @@ fn run(api: &'static Api, h: Handle, tx: Sender<HdrMsg>, ctx: egui::Context, sto
                 mpvlib::EVENT_END_FILE => {
                     if !data.is_null() {
                         let e = unsafe { &*(data as *const mpvlib::EventEndFile) };
-                        if e.reason == mpvlib::END_REASON_EOF {
+                        if e.reason == mpvlib::END_REASON_EOF && eof_marked != playing {
+                            eof_marked = playing;
                             if let Ok(mut s) = shared.lock() {
                                 let w = crate::downloads::really_watched(s.dur, s.dur, s.file_start, s.played, true);
                                 s.finished.push((playing, w));
@@ -756,6 +760,14 @@ fn run(api: &'static Api, h: Handle, tx: Sender<HdrMsg>, ctx: egui::Context, sto
                 }
                 s.volume = api.get_f64(h, "volume").or(s.volume);
                 s.sub_scale = api.get_f64(h, "sub-scale").or(s.sub_scale);
+            }
+            // With keep-open=always the end of a file shows as eof-reached rather than an end-file event.
+            if playing >= 0 && eof_marked != playing && api.get_flag(h, "eof-reached").unwrap_or(false) {
+                eof_marked = playing;
+                if let Ok(mut s) = shared.lock() {
+                    let w = crate::downloads::really_watched(s.dur, s.dur, s.file_start, s.played, true);
+                    s.finished.push((playing, w));
+                }
             }
             let l = track_labels(api, h);
             if l != labels {

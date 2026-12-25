@@ -17,6 +17,8 @@ local drag_frac = 0
 local drag_hit = nil
 local info_open = false
 local last_data = ''
+local up_next_at = nil -- when the next episode starts by itself (countdown at the end of an episode)
+local UP_NEXT = 5
 
 local function ud(key)
     return mp.get_property('user-data/foyer/' .. key, '') or ''
@@ -86,7 +88,7 @@ end
 
 local function controls_visible(top_h, bottom_y)
     if mp.get_property_bool('pause', false) or mp.get_property_bool('idle-active', false) or drag then return true end
-    if ud('find') ~= '' then return true end
+    if ud('find') ~= '' or up_next_at then return true end
     if not mp.get_property_bool('vo-configured', false) then return true end
     if mouse.inside and (mouse.y <= top_h or mouse.y >= bottom_y) then return true end
     return mp.get_time() - last_active < HIDE_AFTER
@@ -201,6 +203,23 @@ local function render()
         button(W - pad - fw, row2, h2, fl, s, function() msg('foyer-fullscreen') end)
     end
 
+    -- Next episode countdown.
+    if up_next_at then
+        local left = math.ceil(up_next_at - mp.get_time())
+        if left <= 0 then
+            up_next_at = nil
+            mp.command('playlist-next')
+        else
+            local nw, nh = math.floor(320 * s), math.floor(84 * s)
+            local nx, ny = W - pad - nw, bottom_y - math.floor(8 * s) - nh
+            rect(nx, ny, nx + nw, ny + nh, INK, '0C')
+            hit(nx, ny, nx + nw, ny + nh, function() end)
+            text(nx + 14 * s, ny + 20 * s, 4, math.floor(15 * s), PAPER, 'Next episode in ' .. left, true)
+            local bx = button(nx + 14 * s, ny + 40 * s, math.floor(30 * s), 'Play now', s, function() up_next_at = nil; mp.command('playlist-next') end, true)
+            button(bx + 8 * s, ny + 40 * s, math.floor(30 * s), 'Cancel', s, function() up_next_at = nil end)
+        end
+    end
+
     -- Find subtitles: Foyer searches and sends "busy or not", a note, then one line per result.
     local find = ud('find')
     if find ~= '' then
@@ -311,6 +330,17 @@ mp.observe_property('mouse-pos', 'native', function(_, p)
     mouse.x, mouse.y, mouse.inside = p.x or -1, p.y or -1, p.hover ~= false
     last_active = mp.get_time()
     if drag and drag_hit then drag_to(drag_hit) end
+    render()
+end)
+
+mp.observe_property('eof-reached', 'bool', function(_, v)
+    local pos = mp.get_property_number('playlist-pos', 0) or 0
+    local count = mp.get_property_number('playlist-count', 1) or 1
+    if v and pos + 1 < count then
+        up_next_at = mp.get_time() + UP_NEXT
+    else
+        up_next_at = nil
+    end
     render()
 end)
 
