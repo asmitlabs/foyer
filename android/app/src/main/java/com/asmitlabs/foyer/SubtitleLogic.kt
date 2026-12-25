@@ -55,3 +55,41 @@ fun sidecarTitle(s: Sidecar): String {
     )
     return if (parts.isEmpty()) s.item.name else parts.joinToString(", ")
 }
+
+/**
+ * OpenSubtitles' "moviehash": the file size plus the 64-bit little-endian sums of the first and last 64 KB,
+ * as 16 lowercase hex digits. [head] and [tail] are those two blocks.
+ */
+fun openSubtitlesHash(size: Long, head: ByteArray, tail: ByteArray): String {
+    var h = size
+    for (block in listOf(head, tail)) {
+        var i = 0
+        while (i + 8 <= block.size) {
+            var word = 0L
+            for (b in 7 downTo 0) word = (word shl 8) or (block[i + b].toLong() and 0xff)
+            h += word
+            i += 8
+        }
+    }
+    return String.format(java.util.Locale.US, "%016x", h)
+}
+
+const val HASH_CHUNK = 65536L
+
+/** From a zip of subtitles, the entry for this episode if the names say, else the first subtitle file. */
+fun pickZipEntry(names: List<String>, season: Int?, episode: Int?): String? {
+    val subs = names.filter { isSubtitleName(it) && !it.startsWith("__MACOSX") }
+    if (season != null && episode != null) subs.firstOrNull { episodeNumber(it.substringAfterLast('/')) == (season to episode) }?.let { return it }
+    return subs.firstOrNull()
+}
+
+/** Up to three languages to search in: the show's remembered one first, then the phone's, then English. */
+fun searchLanguages(remembered: String, phone: List<String>): List<String> =
+    (listOf(remembered) + phone + "en").map { twoLetter(it) }.filter { it.length == 2 }.distinct().take(3)
+
+/** "eng" -> "en", "jpn" -> "ja": the two-letter codes subtitle sites search by. */
+fun twoLetter(code: String): String {
+    val c = code.lowercase().trim()
+    if (c.length != 3) return c
+    return languageCodeForName(languageName(c)) ?: c.take(2)
+}

@@ -35,4 +35,28 @@ class SubtitleLogicTest {
         assertEquals("English, forced", sidecarTitle(Sidecar(f("a.en.forced.srt"), "en", forced = true, hi = false)))
         assertEquals("a.srt", sidecarTitle(Sidecar(f("a.srt"), "", forced = false, hi = false)))
     }
+
+    @Test fun movieHash() {
+        val zeros = ByteArray(65536)
+        assertEquals("0000000000020000", openSubtitlesHash(131072, zeros, zeros))
+        val head = ByteArray(65536).also { it[0] = 1 } // first little-endian word is 1
+        val tail = ByteArray(65536).also { it[8] = 0x10 } // second word is 0x10
+        assertEquals("0000000000020011", openSubtitlesHash(131072, head, tail))
+        val wrap = ByteArray(8) { 0xff.toByte() } // -1: the sum wraps around like an unsigned 64-bit value
+        assertEquals("0000000000000009", openSubtitlesHash(10, wrap, ByteArray(0)))
+    }
+
+    @Test fun zipEntries() {
+        val names = listOf("__MACOSX/x.srt", "readme.txt", "Show.S01E01.srt", "Show.S01E02.srt")
+        assertEquals("Show.S01E02.srt", pickZipEntry(names, 1, 2))
+        assertEquals("Show.S01E01.srt", pickZipEntry(names, null, null))
+        assertEquals(null, pickZipEntry(listOf("readme.txt"), 1, 1))
+    }
+
+    @Test fun languages() {
+        assertEquals(listOf("hi", "en"), searchLanguages("hin", listOf("en", "hi")))
+        assertEquals(listOf("en"), searchLanguages("", emptyList()))
+        assertEquals(listOf("ml", "hi", "ta"), searchLanguages("", listOf("ml", "hi", "ta")))
+        assertEquals(listOf("ja", "en"), searchLanguages("jpn", listOf("en")))
+    }
 }

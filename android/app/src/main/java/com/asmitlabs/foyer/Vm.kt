@@ -271,6 +271,36 @@ class Vm(app: Application) : AndroidViewModel(app) {
         prefs.edit().putString(PREF_DL_AFTER, a.key).apply()
     }
 
+    // ---- OpenSubtitles account (optional: raises its daily download limit) ----
+
+    var askOsSignIn by mutableStateOf(false)
+    var osBusy by mutableStateOf(false)
+    var osError by mutableStateOf("")
+    var osUser by mutableStateOf(prefs.getString(OpenSubtitles.PREF_USER, null).takeIf { prefs.contains(OpenSubtitles.PREF_TOKEN) }.orEmpty())
+
+    fun osSignIn(username: String, password: String) {
+        osBusy = true
+        osError = ""
+        viewModelScope.launch {
+            try {
+                OpenSubtitles(getApplication()).signIn(username.trim(), password)
+                osUser = username.trim()
+                askOsSignIn = false
+                note = "Signed in to OpenSubtitles as $osUser"
+            } catch (e: Exception) {
+                osError = e.message ?: "OpenSubtitles sign-in failed"
+            } finally {
+                osBusy = false
+            }
+        }
+    }
+
+    fun osSignOut() {
+        OpenSubtitles(getApplication()).signOut()
+        osUser = ""
+        note = "Signed out of OpenSubtitles"
+    }
+
     fun playDownload(d: Dl) = playBuiltIn(Item(d.id, d.name, "video/*", d.size, ""), d.folder)
 
     fun refreshContinue() {

@@ -48,6 +48,17 @@ object SubCache {
 }
 
 object DriveFiles {
+    /** Bytes [from] to [to] (inclusive) of a Drive file, for the OpenSubtitles hash. */
+    suspend fun range(token: String, id: String, from: Long, to: Long): ByteArray = withContext(Dispatchers.IO) {
+        val url = "https://www.googleapis.com/drive/v3/files".toHttpUrl().newBuilder()
+            .addPathSegment(id).addQueryParameter("alt", "media").addQueryParameter("supportsAllDrives", "true").build()
+        val req = Request.Builder().url(url).header("Authorization", "Bearer $token").header("Range", "bytes=$from-$to").build()
+        Http.client.newCall(req).execute().use { r ->
+            if (r.code != 206) throw IOException("Google Drive returned ${r.code}")
+            r.body?.bytes() ?: throw IOException("Empty response")
+        }
+    }
+
     /** A small Drive file (a subtitle) in full. Refuses anything over [max] bytes. */
     suspend fun bytes(token: String, id: String, max: Long = SubCache.MAX_BYTES): ByteArray = withContext(Dispatchers.IO) {
         val url = "https://www.googleapis.com/drive/v3/files".toHttpUrl().newBuilder()
