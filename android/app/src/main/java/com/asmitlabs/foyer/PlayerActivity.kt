@@ -91,6 +91,8 @@ import dev.jdtech.mpv.MPVLib.MpvFormat
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /** Observable state shown by the player controls. Only written on the main thread. */
 class PlayerState {
@@ -112,6 +114,12 @@ class PlayerState {
     var upNextIn by mutableStateOf(0)
     /** Size text when the countdown also offers to delete the finished download. */
     var upNextDelete by mutableStateOf("")
+    // Subtitle search
+    var subResults by mutableStateOf<List<SubResult>>(emptyList())
+    var subNote by mutableStateOf("")
+    var subBusy by mutableStateOf(false)
+    /** Goes up each time a found subtitle is loaded, so the panel can close. */
+    var subLoaded by mutableStateOf(0)
     /** Rows for the Info panel, filled when it opens. */
     var info by mutableStateOf<List<Pair<String, String>>>(emptyList())
 }
@@ -151,6 +159,10 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
     private var folder = ""
     private var siblings: List<Item>? = null
     private var langApplied = false
+    private var fileLoaded = false
+    private var sidecarsLoaded = false
+    private val addedSubs = HashSet<String>()
+    private var subQuery: SubQuery? = null
     private var next: Item? = null
     private val countdown = object : Runnable {
         override fun run() {
@@ -274,6 +286,8 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                     onAnswerDelete = { delete -> answerDelete(delete) },
                     onInfo = { state.info = mediaInfo() },
                     onUpNext = { choice -> answerUpNext(choice) },
+                    onFindSubs = { findSubs() },
+                    onPickFound = { r -> pickFoundSub(r) },
                     onExternal = { openExternalAndFinish() },
                     onClose = { finish() },
                     activity = this,
@@ -340,6 +354,9 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
     private fun startPlayback(m: MPVLib) {
         requestAudioFocus()
         langApplied = false
+        fileLoaded = false
+        sidecarsLoaded = false
+        addedSubs.clear()
         if (!backgroundService && prefs.getBoolean(PREF_BACKGROUND, true)) backgroundService = PlaybackService.start(this)
         val saved = prefs.getLong(resumeKey(item!!.id), 0L).toDouble()
         val start = resumeStart(saved, 0.0)
@@ -457,6 +474,112 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                 Downloads.mine().filter { it.folder == folder && it.status == DlStatus.Done && Downloads.localFile(it.id) != null }
                     .map { Item(it.id, it.name, "video/*", it.size, "") }
             }
+            loadSidecars()
+        }
+    }
+
+    // ---- Subtitle files next to the video ----
+
+    /** Adds the .srt/.ass/.ssa/.vtt files that sit beside this video in Drive (saved on the phone, so offline too). */
+    private fun loadSidecars() {
+        val cur = item ?: return
+        if (sidecarsLoaded || !fileLoaded) return
+        // Online, wait for the folder listing; offline (or no folder) the saved copies are all there is.
+        if (folder.isNotEmpty() && folder != "home" && siblings == null) return
+        sidecarsLoaded = true
+        lifecycleScope.launch {
+            siblings?.let { runCatching { SubCache.fetchSidecars(this@PlayerActivity, cur, it) } }
+            if (item?.id == cur.id) addSubFiles(cur, SubCache.files(this@PlayerActivity, cur.id))
+        }
+    }
+
+    // ---- Subtitle search: OpenSubtitles first, SubDL as the fallback ----
+
+    private suspend fun subtitleQuery(cur: Item): SubQuery {
+        val g = MetaTools.guess(cur.name, true)
+        val ep = episodeNumber(cur.name)
+        val l = local
+        val hash = if (l != null) withContext(Dispatchers.IO) { SubSearch.hashLocal(l) } else if (cur.size > 0) SubSearch.hashDrive(cur.id, cur.size) else null
+        val remembered = prefs.getString(langKey(folder), null)?.let { runCatching { JSONObject(it).optString("sub") }.getOrNull() }
+            ?.takeIf { it != "off" }.orEmpty()
+        val phone = android.os.LocaleList.getDefault().let { list -> (0 until list.size()).map { list[it].language } }
+        return SubQuery(g.title.ifEmpty { cur.name.substringBeforeLast('.') }, g.year, ep?.first, ep?.second, hash, searchLanguages(remembered, phone))
+    }
+
+    private fun findSubs(skip: Set<String> = emptySet(), note: String = "") {
+        val cur = item ?: return
+        state.subBusy = true
+        state.subResults = emptyList()
+        state.subNote = note
+        lifecycleScope.launch {
+            val q = subQuery?.takeIf { item?.id == cur.id && skip.isNotEmpty() } ?: subtitleQuery(cur)
+            subQuery = q
+            val (results, why) = SubSearch.search(this@PlayerActivity, q, skip)
+            if (item?.id != cur.id) return@launch
+            state.subResults = results
+            state.subNote = listOf(note, why).filter { it.isNotEmpty() }.joinToString(" ")
+            state.subBusy = false
+        }
+    }
+
+    private fun pickFoundSub(r: SubResult) {
+        val cur = item ?: return
+        val q = subQuery ?: return
+        state.subBusy = true
+        lifecycleScope.launch {
+            try {
+                val provider = SubSearch.provider(this@PlayerActivity, r.provider) ?: throw java.io.IOException("${r.provider} isn't available")
+                val (name, bytes) = provider.download(r, q)
+                val ext = name.substringAfterLast('.', "").lowercase().takeIf { it in SUB_EXT } ?: "srt"
+                val lang = twoLetter(r.lang)
+                // Saved beside the video's other subtitles, named so the language reads back from the name offline.
+                val saveAs = "${cur.name.substringBeforeLast('.')}.${lang.ifEmpty { "und" }}.${r.provider.lowercase()}${r.id.filter { it.isLetterOrDigit() }.take(24)}.$ext"
+                val f = withContext(Dispatchers.IO) { SubCache.save(this@PlayerActivity, cur.id, saveAs, bytes) }
+                if (item?.id != cur.id) return@launch
+                val m = live() ?: return@launch
+                addedSubs.add(f.absolutePath)
+                val title = "${languageName(lang).ifEmpty { "Subtitles" }} (${r.provider})"
+                m.command(if (lang.isNotEmpty()) arrayOf("sub-add", f.absolutePath, "select", title, lang) else arrayOf("sub-add", f.absolutePath, "select", title))
+                refreshTracks()
+                if (lang.isNotEmpty()) rememberLanguage("sub", lang)
+                state.subBusy = false
+                state.subLoaded += 1
+            } catch (e: SubLimitReached) {
+                if (r.provider != "SubDL" && SubDl.available) {
+                    findSubs(skip = setOf(r.provider), note = "${e.message}. Showing SubDL instead.")
+                } else {
+                    state.subNote = e.message.orEmpty()
+                    state.subBusy = false
+                }
+            } catch (e: Exception) {
+                state.subNote = e.message ?: "Couldn't download that subtitle"
+                state.subBusy = false
+            }
+        }
+    }
+
+    /** Hands saved subtitle files to mpv, then picks one if the user hasn't already chosen. */
+    private fun addSubFiles(cur: Item, files: List<java.io.File>) {
+        val m = live() ?: return
+        val subs = sidecarsFor(cur.name, files.map { Item(it.absolutePath, it.name, "text/plain", it.length(), "") })
+        var added = false
+        for (s in subs) {
+            if (!addedSubs.add(s.item.id)) continue
+            val args = if (s.lang.isNotEmpty()) arrayOf("sub-add", s.item.id, "auto", sidecarTitle(s), s.lang) else arrayOf("sub-add", s.item.id, "auto", sidecarTitle(s))
+            runCatching { m.command(args) }
+            added = true
+        }
+        if (!added) return
+        val count = m.getPropertyInt("track-list/count") ?: return
+        state.tracks = parseTracks(count) { m.getPropertyString(it) }
+        langApplied = false
+        applyLanguages()
+        // Nothing chosen yet and no "off" remembered for this show: use the phone's language, or the only file there is.
+        val remembered = prefs.getString(langKey(folder), null)?.let { runCatching { JSONObject(it).optString("sub") }.getOrNull() }.orEmpty()
+        if (remembered.isEmpty() && state.tracks.none { it.kind == TrackKind.Sub && it.selected }) {
+            val external = state.tracks.filter { it.kind == TrackKind.Sub && it.external }
+            val pick = pickTrack(external, TrackKind.Sub, java.util.Locale.getDefault().language) ?: external.singleOrNull()?.id
+            pick?.let { m.setPropertyString("sid", it.toString()) }
         }
     }
 
@@ -600,7 +723,13 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
     // ---- Events from mpv. These arrive on mpv's own thread, so hop to main. ----
 
     override fun event(eventId: Int) {
-        if (eventId == MpvEvent.MPV_EVENT_FILE_LOADED) main.post { refreshTracks(); applyHdr(); applyLanguages() }
+        if (eventId == MpvEvent.MPV_EVENT_FILE_LOADED) main.post {
+            refreshTracks()
+            applyHdr()
+            applyLanguages()
+            fileLoaded = true
+            loadSidecars()
+        }
     }
 
     private var hdrDisplay = DisplayHdr.NONE
@@ -904,7 +1033,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
 // Controls
 // ---------------------------------------------------------------------------------------------
 
-private enum class Panel { None, Audio, Subs, SubSize, Speed, Info }
+private enum class Panel { None, Audio, Subs, SubSize, SubFind, Speed, Info }
 
 @Composable
 private fun PlayerScreen(
@@ -922,6 +1051,8 @@ private fun PlayerScreen(
     onAnswerDelete: (Boolean) -> Unit,
     onInfo: () -> Unit,
     onUpNext: (Int) -> Unit,
+    onFindSubs: () -> Unit,
+    onPickFound: (SubResult) -> Unit,
     onExternal: () -> Unit,
     onClose: () -> Unit,
     activity: ComponentActivity,
@@ -995,6 +1126,7 @@ private fun PlayerScreen(
     LaunchedEffect(state.askDelete, keys) {
         if (keys && state.askDelete.isNotEmpty()) runCatching { keepFocus.requestFocus() }
     }
+    LaunchedEffect(state.subLoaded) { if (panel == Panel.SubFind) panel = Panel.None }
 
     BackHandler(enabled = panel != Panel.None) { panel = Panel.None }
     // Locked means locked: Back shows the Unlock button instead of leaving the player.
@@ -1201,13 +1333,15 @@ private fun PlayerScreen(
             }
             Panel.Subs -> {
                 val list = state.tracks.filter { it.kind == TrackKind.Sub }
-                val rows = listOf("Text size: ${subScaleLabel(state.subScale)}" to false, "Off" to list.none { it.selected }) +
-                    list.map { trackLabel(it) to it.selected }
+                val canFind = SubSearch.available
+                val actions = listOfNotNull("Text size: ${subScaleLabel(state.subScale)}", "Find subtitles online".takeIf { canFind })
+                val rows = actions.map { it to false } + listOf("Off" to list.none { it.selected }) + list.map { trackLabel(it) to it.selected }
                 PickerPanel("Subtitles", rows, "", { panel = Panel.None }, autoFocus = keys) { i ->
-                    when (i) {
-                        0 -> { panel = Panel.SubSize }
-                        1 -> { onPickSub(0); panel = Panel.None }
-                        else -> { onPickSub(list[i - 2].id); panel = Panel.None }
+                    when {
+                        i == 0 -> { panel = Panel.SubSize }
+                        canFind && i == 1 -> { onFindSubs(); panel = Panel.SubFind }
+                        i == actions.size -> { onPickSub(0); panel = Panel.None }
+                        else -> { onPickSub(list[i - actions.size - 1].id); panel = Panel.None }
                     }
                 }
             }
@@ -1218,6 +1352,7 @@ private fun PlayerScreen(
                 }
             }
             Panel.Info -> InfoPanel(state.info) { panel = Panel.None }
+            Panel.SubFind -> SubFindPanel(state, onRetry = onFindSubs, onPick = onPickFound) { panel = Panel.None }
             Panel.Speed -> {
                 PickerPanel("Playback speed", SPEEDS.map { speedLabel(it) to (it == state.speed) }, "", { panel = Panel.None }, autoFocus = keys) { i ->
                     onSpeed(SPEEDS[i]); panel = Panel.None
@@ -1271,6 +1406,38 @@ private fun PickerPanel(
                     ) {
                         Text(label, color = if (selected) Amber else Paper, fontSize = 15.sp, modifier = Modifier.weight(1f))
                         if (selected) Text("\u2713", color = Amber, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SubFindPanel(state: PlayerState, onRetry: () -> Unit, onPick: (SubResult) -> Unit, onDismiss: () -> Unit) {
+    Box(Modifier.fillMaxSize().background(Color(0x88000000)).clickable(onClick = onDismiss), contentAlignment = Alignment.CenterEnd) {
+        Column(
+            Modifier.fillMaxHeight().widthIn(min = 280.dp, max = 420.dp).background(PanelC).clickable(enabled = false) {}.padding(vertical = 12.dp),
+        ) {
+            Text("Find subtitles", color = Paper, fontWeight = FontWeight.Bold, fontSize = 17.sp, modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp))
+            if (state.subNote.isNotEmpty()) Text(state.subNote, color = Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp))
+            if (state.subBusy) {
+                CircularProgressIndicator(Modifier.padding(18.dp).size(28.dp), color = Amber)
+            } else if (state.subResults.isEmpty()) {
+                Text("No subtitles found for this video.", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(18.dp))
+                TextButton(onClick = onRetry, modifier = Modifier.padding(horizontal = 8.dp).focusRing()) { Text("Search again", color = Amber) }
+            }
+            if (!state.subBusy) LazyColumn {
+                items(state.subResults) { r ->
+                    Column(Modifier.fillMaxWidth().focusRing(RoundedCornerShape(0.dp)).clickable { onPick(r) }.padding(horizontal = 18.dp, vertical = 10.dp)) {
+                        val tags = listOfNotNull(
+                            languageName(r.lang).ifEmpty { r.lang.uppercase() }.ifEmpty { null },
+                            "matches this file".takeIf { r.exact },
+                            "SDH".takeIf { r.hearingImpaired },
+                            r.provider,
+                        )
+                        Text(r.release.ifEmpty { "Subtitle" }, color = if (r.exact) Amber else Paper, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(tags.joinToString(" \u00B7 "), color = Muted, fontSize = 12.sp)
                     }
                 }
             }

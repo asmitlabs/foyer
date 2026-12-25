@@ -109,6 +109,7 @@ fun FoyerApp(vm: Vm, onSignIn: () -> Unit) {
                 Stage.Ready -> if (vm.showDownloads) DownloadsScreen(vm) else LibraryScreen(vm)
             }
             if (vm.stage == Stage.Ready) DownloadDialogs(vm)
+            if (vm.askOsSignIn) OsSignInDialog(vm)
         }
     }
 }
@@ -269,6 +270,12 @@ private fun Menu(vm: Vm) {
                     onClick = { vm.useBackgroundPlay(!vm.backgroundPlay); open = false },
                 )
             }
+            if (OpenSubtitles.available) {
+                DropdownMenuItem(
+                    text = { Text(if (vm.osUser.isEmpty()) "Sign in to OpenSubtitles" else "Sign out of OpenSubtitles (${vm.osUser})") },
+                    onClick = { open = false; if (vm.osUser.isEmpty()) vm.askOsSignIn = true else vm.osSignOut() },
+                )
+            }
             DropdownMenuItem(text = { Text("Sign out") }, onClick = {
                 open = false
                 if (Downloads.mine().isNotEmpty()) vm.askSignOut = true else vm.signOut()
@@ -384,6 +391,37 @@ private fun Modifier.menuKey(open: () -> Unit): Modifier = onPreviewKeyEvent { e
     } else {
         false
     }
+}
+
+/** Your own OpenSubtitles account. Only the session token it returns is kept on the phone. */
+@Composable
+private fun OsSignInDialog(vm: Vm) {
+    var user by remember { mutableStateOf("") }
+    var pass by remember { mutableStateOf("") }
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = { if (!vm.osBusy) vm.askOsSignIn = false },
+        title = { Text("Sign in to OpenSubtitles") },
+        text = {
+            Column {
+                Text("Signing in raises how many subtitles you can download a day. Foyer keeps only the session, not your password.", color = Muted, fontSize = 13.sp)
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(value = user, onValueChange = { user = it }, singleLine = true, label = { Text("Username") })
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = pass, onValueChange = { pass = it }, singleLine = true, label = { Text("Password") },
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Password),
+                )
+                if (vm.osError.isNotEmpty()) Text(vm.osError, color = Warn, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { vm.osSignIn(user, pass) }, enabled = !vm.osBusy && user.isNotBlank() && pass.isNotEmpty(), modifier = Modifier.focusRing()) {
+                Text(if (vm.osBusy) "Signing in..." else "Sign in", color = Amber)
+            }
+        },
+        dismissButton = { TextButton(onClick = { vm.askOsSignIn = false }, enabled = !vm.osBusy, modifier = Modifier.focusRing()) { Text("Cancel", color = Muted) } },
+    )
 }
 
 private fun humanSize(b: Long): String = humanBytes(b)

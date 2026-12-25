@@ -438,7 +438,12 @@ class DownloadService : Service() {
             }
             when (result) {
                 Step.Complete -> {
-                    finish(id, part, Downloads.get(id) ?: return)
+                    val d = Downloads.get(id) ?: return
+                    finish(id, part, d)
+                    // Bring the subtitle files from the same Drive folder along, so they work offline too.
+                    if (d.folder.isNotEmpty()) runCatching {
+                        SubCache.fetchSidecars(this, Item(d.id, d.name, "video/*", d.size, ""), Drive.children(Auth.token(), d.folder))
+                    }
                     return
                 }
                 is Step.Restart -> {
