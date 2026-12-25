@@ -19,6 +19,8 @@ jobs:
       FOYER_GOOGLE_CLIENT_ID: ${{ secrets.FOYER_GOOGLE_CLIENT_ID }}
       FOYER_GOOGLE_CLIENT_SECRET: ${{ secrets.FOYER_GOOGLE_CLIENT_SECRET }}
       FOYER_TMDB_KEY: ${{ secrets.FOYER_TMDB_KEY }}
+      FOYER_OPENSUBTITLES_KEY: ${{ secrets.FOYER_OPENSUBTITLES_KEY }}
+      FOYER_SUBDL_KEY: ${{ secrets.FOYER_SUBDL_KEY }}
     steps:
       - uses: actions/checkout@v7
 

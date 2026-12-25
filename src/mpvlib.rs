@@ -29,6 +29,7 @@ pub const EVENT_LOG_MESSAGE: c_int = 2;
 pub const EVENT_START_FILE: c_int = 6;
 pub const EVENT_END_FILE: c_int = 7;
 pub const EVENT_FILE_LOADED: c_int = 8;
+pub const EVENT_CLIENT_MESSAGE: c_int = 16;
 
 pub const END_REASON_EOF: c_int = 0;
 pub const END_REASON_ERROR: c_int = 4;
@@ -71,6 +72,22 @@ pub struct Event {
 pub struct EventEndFile {
     pub reason: c_int,
     pub error: c_int,
+}
+
+#[repr(C)]
+pub struct EventClientMessage {
+    pub num_args: c_int,
+    pub args: *const *const c_char,
+}
+
+impl EventClientMessage {
+    /// The message's words (`script-message a b` gives ["a", "b"]).
+    pub fn words(&self) -> Vec<String> {
+        if self.args.is_null() || self.num_args <= 0 {
+            return vec![];
+        }
+        (0..self.num_args as usize).map(|i| unsafe { cstr_to_string(*self.args.add(i)) }).collect()
+    }
 }
 
 #[repr(C)]
@@ -469,7 +486,8 @@ pub fn self_check() -> (String, bool) {
     match api.create() {
         Ok(h2) => {
             base_options(api, h2);
-            let (rejected, fatal) = crate::hdr::apply_options(api, h2, &crate::hdr::hdr_options(true));
+            let embed = crate::hdr::Embed { wid: 0, script: String::new(), fonts_dir: String::new() };
+            let (rejected, fatal) = crate::hdr::apply_options(api, h2, &crate::hdr::hdr_options(true, Some(&embed)));
             r.push_str(&format!("hdr options: {} (rejected: {:?})\n", if fatal { "FAILED" } else { "ok" }, rejected));
             if fatal {
                 ok = false;

@@ -92,12 +92,30 @@ pub fn track_label(t: &Track) -> String {
     s
 }
 
+/// How long the "Next episode in" countdown runs at the end of an episode.
+const UP_NEXT: Duration = Duration::from_secs(5);
+
 const SUB_SCALE_MIN: f64 = 0.3;
 const SUB_SCALE_MAX: f64 = 4.0;
 
 /// Moves the subtitle size by `delta` (0.1 = 10%), kept between 30% and 400% and rounded to whole percents.
 pub fn step_sub_scale(cur: f64, delta: f64) -> f64 {
     (((cur + delta) * 100.0).round() / 100.0).clamp(SUB_SCALE_MIN, SUB_SCALE_MAX)
+}
+
+/// Arguments for mpv's `loadfile`, with per-file options (such as "alang=jpn") when there are any.
+pub fn loadfile_args(url: &str, flag: &str, index: i64, opts: &str) -> Vec<String> {
+    let mut v = vec!["loadfile".to_string(), url.to_string(), flag.to_string()];
+    if !opts.is_empty() {
+        v.push(index.to_string());
+        v.push(opts.to_string());
+    }
+    v
+}
+
+fn run_loadfile(api: &Api, h: Handle, args: &[String]) -> Result<(), String> {
+    let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    api.command(h, &refs)
 }
 
 pub fn fmt_time(secs: f64) -> String {
@@ -222,6 +240,11 @@ pub enum Action {
     Step(i32),
     /// The video is HDR and the display is too: reopen it (at this many seconds) in the HDR window.
     SwitchHdr(f64),
+    /// Find subtitles online for this video.
+    FindSubs,
+    /// Download and load this result of the subtitle search.
+    PickSub(usize),
+    CloseFind,
 }
 
 pub struct Player {
@@ -258,10 +281,26 @@ pub struct Player {
     hdr_checked: bool,
     want_hdr: Option<f64>,
     resume: Option<f64>,
+    /// Info panel (I key or the Info button) and the HDR badge, refreshed every second or so.
+    info: crate::mediainfo::Info,
+    info_at: Instant,
+    show_info: bool,
+    display_hdr: bool,
+    lang_pick: Option<(Kind, String)>,
+    /// Seconds actually played of this video, and where this session started in it (for delete after watching).
+    played: f64,
+    session_start: f64,
+    /// Set by the app: whether subtitle search is available, and the search panel's state.
+    pub can_find: bool,
+    pub find: Option<crate::subs::FindState>,
+    want: Option<Action>,
+    /// When the episode ended and the next one is about to start (the countdown on screen).
+    up_next: Option<Instant>,
 }
 
 impl Player {
-    pub fn new(ctx: &egui::Context, url: &str, title: &str, volume: f64, sub_scale: f64, start: f64) -> Result<Player, String> {
+    /// `opts` are mpv per-file options for this video (remembered languages, subtitle files), may be empty.
+    pub fn new(ctx: &egui::Context, url: &str, title: &str, volume: f64, sub_scale: f64, start: f64, opts: &str) -> Result<Player, String> {
         let api = mpvlib::api()?;
         let h = api.create()?;
         mpvlib::base_options(api, h);
@@ -293,7 +332,7 @@ impl Player {
         let sub_scale = sub_scale.clamp(SUB_SCALE_MIN, SUB_SCALE_MAX);
         api.set(h, "sub-scale", &format!("{}", sub_scale));
         api.set(h, "start", &format!("{}", start.max(0.0)));
-        if let Err(e) = api.command(h, &["loadfile", url]) {
+        if let Err(e) = run_loadfile(api, h, &loadfile_args(url, "replace", -1, opts)) {
             api.destroy(h);
             return Err(format!("mpv could not open the video: {}", e));
         }
@@ -331,6 +370,17 @@ impl Player {
             hdr_checked: false,
             want_hdr: None,
             resume: None,
+            info: Default::default(),
+            info_at: Instant::now(),
+            show_info: false,
+            display_hdr: crate::hdr::display_hdr_enabled(),
+            lang_pick: None,
+            played: 0.0,
+            session_start: start.max(0.0),
+            can_find: false,
+            find: None,
+            want: None,
+            up_next: None,
         })
     }
 
@@ -343,13 +393,20 @@ impl Player {
         }
     }
 
+    /// Whether this video was watched to the end for real (not skipped to the credits). See downloads::really_watched.
+    pub fn really_watched(&self) -> bool {
+        crate::downloads::really_watched(self.pos, self.dur, self.session_start, self.played, self.finished)
+    }
+
     /// Switches to another video in the same mpv instance (no window or player restart).
-    pub fn switch_to(&mut self, url: &str, title: &str, start: f64) -> Result<(), String> {
+    pub fn switch_to(&mut self, url: &str, title: &str, start: f64, opts: &str) -> Result<(), String> {
         self.api.set(self.h, "start", &format!("{}", start.max(0.0)));
         self.finished = false;
-        self.api.command(self.h, &["loadfile", url, "replace"]).map_err(|e| format!("mpv could not open the video: {}", e))?;
+        run_loadfile(self.api, self.h, &loadfile_args(url, "replace", -1, opts)).map_err(|e| format!("mpv could not open the video: {}", e))?;
         self.title = title.to_string();
-        self.pos = 0.0;
+        self.pos = start.max(0.0);
+        self.played = 0.0;
+        self.session_start = start.max(0.0);
         self.dur = 0.0;
         self.paused = false;
         self.buffering = false;
@@ -358,9 +415,11 @@ impl Player {
         self.audio.clear();
         self.subs.clear();
         self.ended = false;
+        self.up_next = None;
         self.want_step = 0;
         self.hdr_checked = false;
         self.want_hdr = None;
+        self.info = Default::default();
         self.last_active = Instant::now();
         Ok(())
     }
@@ -432,7 +491,13 @@ impl Player {
     }
 
     fn poll(&mut self) {
+        let before = self.pos;
         self.pos = self.api.get_f64(self.h, "time-pos").unwrap_or(self.pos);
+        // Count only time that really played (small forward steps while playing), not seeks.
+        let step = self.pos - before;
+        if self.loaded && !self.paused && step > 0.0 && step < 3.0 {
+            self.played += step;
+        }
         self.dur = self.api.get_f64(self.h, "duration").unwrap_or(self.dur);
         self.paused = self.api.get_flag(self.h, "pause").unwrap_or(self.paused);
         self.muted = self.api.get_flag(self.h, "mute").unwrap_or(self.muted);
@@ -448,6 +513,11 @@ impl Player {
         }
         if self.loaded && self.tracks_at.elapsed() > Duration::from_secs(2) {
             self.refresh_tracks();
+        }
+        if self.loaded && self.info_at.elapsed() > Duration::from_secs(1) {
+            self.info_at = Instant::now();
+            let (api, h) = (self.api, self.h);
+            self.info = crate::mediainfo::gather(&|k| api.get_string(h, k), false, self.display_hdr);
         }
     }
 
@@ -498,7 +568,28 @@ impl Player {
         let prop = if kind == Kind::Audio { "aid" } else { "sid" };
         let v = id.map(|i| i.to_string()).unwrap_or_else(|| "no".into());
         self.api.set(self.h, prop, &v);
+        let list = if kind == Kind::Audio { &self.audio } else { &self.subs };
+        let lang = match id {
+            None => "no".to_string(),
+            Some(i) => list.iter().find(|t| t.id == i).map(|t| t.lang.clone()).unwrap_or_default(),
+        };
+        self.lang_pick = Some((kind, lang));
         self.refresh_tracks();
+    }
+
+    /// Adds a subtitle file and shows it (a subtitle found online).
+    pub fn add_sub(&mut self, path: &str, title: &str, lang: &str) {
+        let mut args = vec!["sub-add", path, "select", title];
+        if !lang.is_empty() {
+            args.push(lang);
+        }
+        let _ = self.api.command(self.h, &args);
+        self.refresh_tracks();
+    }
+
+    /// The language the user just picked by hand (subtitles off is "no"), for remembering it for the show.
+    pub fn take_lang_pick(&mut self) -> Option<(Kind, String)> {
+        self.lang_pick.take()
     }
 
     fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
@@ -593,15 +684,19 @@ impl Player {
         if mute {
             self.toggle_mute();
         }
-        let (smaller, larger, prev_key, next_key) = ctx.input_mut(|i| {
+        let (smaller, larger, prev_key, next_key, info_key) = ctx.input_mut(|i| {
             use egui::{Key, Modifiers};
             (
                 i.consume_key(Modifiers::NONE, Key::OpenBracket),
                 i.consume_key(Modifiers::NONE, Key::CloseBracket),
                 i.consume_key(Modifiers::NONE, Key::P) || i.consume_key(Modifiers::NONE, Key::PageUp),
                 i.consume_key(Modifiers::NONE, Key::N) || i.consume_key(Modifiers::NONE, Key::PageDown),
+                i.consume_key(Modifiers::NONE, Key::I),
             )
         });
+        if info_key {
+            self.show_info = !self.show_info;
+        }
         if prev_key && self.has_prev {
             self.want_step = -1;
         }
@@ -611,6 +706,12 @@ impl Player {
         if self.ended {
             self.ended = false;
             if self.has_next {
+                self.up_next = Some(Instant::now());
+            }
+        }
+        if let Some(t) = self.up_next {
+            if t.elapsed() >= UP_NEXT {
+                self.up_next = None;
                 self.want_step = 1;
             }
         }
@@ -627,7 +728,7 @@ impl Player {
             self.set_fullscreen(&ctx, false);
         }
         let moved = ctx.input(|i| i.pointer.delta().length_sq() > 0.0 || i.pointer.any_down());
-        if moved || space || left || right || up || down || mute || full || esc || smaller || larger || prev_key || next_key {
+        if moved || space || left || right || up || down || mute || full || esc || smaller || larger || prev_key || next_key || info_key {
             self.last_active = Instant::now();
         }
 
@@ -651,6 +752,8 @@ impl Player {
                 || !self.loaded
                 || over_bars
                 || self.last_active.elapsed() < Duration::from_secs(3)
+                || self.find.as_ref().map(|f| f.open).unwrap_or(false)
+                || self.up_next.is_some()
                 || egui::Popup::is_any_open(&ctx);
             if !controls {
                 ctx.set_cursor_icon(egui::CursorIcon::None);
@@ -670,12 +773,90 @@ impl Player {
                             action = Action::Close;
                         }
                         ui.label(egui::RichText::new(self.title.clone()).color(PAPER).strong().size(16.0));
+                        if !self.info.badge.is_empty() {
+                            let b = egui::Button::new(egui::RichText::new(self.info.badge.clone()).color(INK).strong().size(12.0)).fill(AMBER).sense(egui::Sense::hover());
+                            ui.add(b).on_hover_text("This video is HDR. Info shows how it reaches your screen.");
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !self.info.rows.is_empty() && ui.selectable_label(self.show_info, "Info").on_hover_text("Video details (I)").clicked() {
+                                self.show_info = !self.show_info;
+                            }
+                        });
                     });
                 });
 
                 painter.rect_filled(bottom, 0.0, egui::Color32::from_black_alpha(170));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(bottom.shrink2(egui::vec2(16.0, 10.0))), |ui| {
                     self.controls_ui(ui, &ctx);
+                });
+            }
+
+            if let Some(t) = self.up_next {
+                let left = UP_NEXT.saturating_sub(t.elapsed()).as_secs_f32().ceil() as u32;
+                let r = egui::Rect::from_min_size(egui::pos2(rect.right() - 336.0, rect.bottom() - 112.0 - 92.0), egui::vec2(320.0, 84.0));
+                painter.rect_filled(r, 8.0, INK.gamma_multiply(0.95));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(r.shrink(14.0)), |ui| {
+                    ui.label(egui::RichText::new(format!("Next episode in {}", left)).color(PAPER).strong().size(15.0));
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(egui::RichText::new("Play now").color(INK).strong()).fill(AMBER)).clicked() {
+                            self.up_next = None;
+                            self.want_step = 1;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.up_next = None;
+                        }
+                    });
+                });
+            }
+
+            if let Some(f) = self.find.clone().filter(|f| f.open) {
+                let rows = f.results.len().min(12);
+                let h = 86.0 + rows as f32 * 26.0;
+                let r = egui::Rect::from_min_size(egui::pos2(rect.left() + 16.0, rect.bottom() - 112.0 - h), egui::vec2(620.0_f32.min(rect.width() - 32.0), h));
+                painter.rect_filled(r, 8.0, INK.gamma_multiply(0.95));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(r.shrink(14.0)), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Find subtitles").color(AMBER).strong().size(15.0));
+                        if f.busy {
+                            ui.spinner();
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Close").clicked() {
+                                self.want = Some(Action::CloseFind);
+                            }
+                        });
+                    });
+                    if !f.note.is_empty() {
+                        ui.label(egui::RichText::new(f.note.clone()).color(MUTED).size(12.0));
+                    } else if f.busy && f.results.is_empty() {
+                        ui.label(egui::RichText::new("Searching...").color(MUTED).size(12.0));
+                    }
+                    egui::ScrollArea::vertical().max_height(rows as f32 * 26.0 + 4.0).show(ui, |ui| {
+                        for (i, x) in f.results.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                if ui.add_enabled(!f.busy, egui::Button::new("Use")).clicked() {
+                                    self.want = Some(Action::PickSub(i));
+                                }
+                                ui.label(egui::RichText::new(x.label()).color(if x.exact { AMBER } else { PAPER }).size(13.0));
+                            });
+                        }
+                    });
+                });
+            }
+
+            if self.show_info && !self.info.rows.is_empty() {
+                let h = 44.0 + self.info.rows.len() as f32 * 20.0;
+                let r = egui::Rect::from_min_size(egui::pos2(rect.right() - 396.0, rect.top() + 64.0), egui::vec2(380.0, h));
+                painter.rect_filled(r, 8.0, INK.gamma_multiply(0.92));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(r.shrink(14.0)), |ui| {
+                    ui.label(egui::RichText::new("Info").color(AMBER).strong().size(15.0));
+                    egui::Grid::new("foyer-info").num_columns(2).spacing(egui::vec2(14.0, 4.0)).show(ui, |ui| {
+                        for (k, v) in &self.info.rows {
+                            ui.label(egui::RichText::new(k).color(MUTED).size(13.0));
+                            ui.label(egui::RichText::new(v).color(PAPER).size(13.0));
+                            ui.end_row();
+                        }
+                    });
                 });
             }
 
@@ -703,6 +884,11 @@ impl Player {
         if matches!(action, Action::None) {
             if let Some(p) = self.want_hdr.take() {
                 action = Action::SwitchHdr(p);
+            }
+        }
+        if matches!(action, Action::None) {
+            if let Some(a) = self.want.take() {
+                action = a;
             }
         }
         if matches!(action, Action::None) && self.want_step != 0 {
@@ -805,6 +991,10 @@ impl Player {
                     }
                 }
             });
+
+            if self.can_find && ui.button("Find").on_hover_text("Find subtitles online").clicked() {
+                self.want = Some(Action::FindSubs);
+            }
 
             ui.label(egui::RichText::new("Size").color(MUTED));
             if ui.button("A-").on_hover_text("Smaller subtitles ([)").clicked() {

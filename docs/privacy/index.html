@@ -19,7 +19,7 @@
   <main>
     <div class="wrap doc">
       <h1>Privacy policy</h1>
-      <p class="updated">Last updated 24 December 2026</p>
+      <p class="updated">Last updated 25 December 2026</p>
 
       <p>Foyer is an app for Windows and Android by Asmit Labs that shows the films and TV shows in your Google Drive and plays them in its built-in video player (or a player you choose) on your own device. This policy explains what Foyer does with your information. The short version: Foyer works on your own device, and Asmit Labs does not receive, store or see your Google data.</p>
 
@@ -37,20 +37,27 @@
         <li>When you play a video, its data is fetched from Google Drive on your computer and handed to your video player through a link that works only on your own computer.</li>
         <li>Your email address is used only to display it in the app.</li>
         <li>If posters are on, film and show titles taken from file names are looked up on TMDB (see below).</li>
+        <li>If you download a video, it is copied from your Drive to your device so it plays without internet.</li>
+        <li>If you use <b>Find subtitles</b>, the video's title, season and episode, a short fingerprint of the file and your languages are sent to OpenSubtitles or SubDL (see below).</li>
       </ul>
-      <p>Foyer does not use your information for advertising, profiling or analytics, and does not sell it. Apart from the poster lookups below, it is not shared with anyone.</p>
+      <p>Foyer does not use your information for advertising, profiling or analytics, and does not sell it. Apart from the poster and subtitle lookups below, it is not shared with anyone.</p>
 
       <h2>Posters and film details (TMDB)</h2>
       <p>To show posters and short descriptions, Foyer takes a film or show title (and year, when the name contains one) from a file or folder name in your Drive and sends only that text to the <a href="https://www.themoviedb.org">TMDB</a> service, then downloads the poster picture from TMDB's image server. No Google account details, email address or file contents are sent. TMDB sees your IP address, as any web service does. Results are kept on your computer so each title is asked for once. You can turn this off with the <b>Posters</b> button in the app, and then nothing is sent to TMDB.</p>
       <p>This product uses the TMDB API but is not endorsed or certified by TMDB.</p>
 
+      <h2>Subtitles (OpenSubtitles and SubDL)</h2>
+      <p>Only when you choose <b>Find subtitles</b> in the player, Foyer searches <a href="https://www.opensubtitles.com">OpenSubtitles</a>, and <a href="https://subdl.com">SubDL</a> when OpenSubtitles has nothing or its daily limit is used up. OpenSubtitles receives the title, year, season and episode taken from the file name, up to three language codes, and the file's OpenSubtitles hash: a 16-character number computed from the file's size and its first and last 64 KB, which Foyer reads from Drive (or from the downloaded copy) for this. SubDL receives the title, season, episode and languages, not the hash. No Google account details, email address or other file contents are sent. Both services see your IP address. If you sign in to your own OpenSubtitles account in Foyer, your username and password go only to OpenSubtitles; Foyer keeps only the session it returns. The subtitle you pick is saved on your device and loads with that video from then on.</p>
+
       <h2>Google user data</h2>
-      <p>Foyer's use and transfer to any other app of information received from Google APIs will adhere to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements. Data from Google is used only to provide the features you see in the app. The only part of it that leaves your computer is the film and show titles sent to TMDB for posters, described above, and you can turn that off. Asmit Labs never receives it, and it is never sold, used for advertising, or used to train AI or machine-learning models.</p>
+      <p>Foyer's use and transfer to any other app of information received from Google APIs will adhere to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements. Data from Google is used only to provide the features you see in the app. The only parts of it that leave your device are the film and show titles sent to TMDB for posters, and, when you use Find subtitles, the title, episode and file hash sent to OpenSubtitles or SubDL, both described above. You can turn posters off, and subtitles are only looked up when you ask. Asmit Labs never receives it, and it is never sold, used for advertising, or used to train AI or machine-learning models.</p>
 
       <h2>Where it is stored and for how long</h2>
       <ul>
         <li>Your Google sign-in token is stored on your device: in Windows Credential Manager on Windows, and in the app's private storage on Android, which other apps cannot read. It is removed when you choose <b>Sign out</b>.</li>
-        <li>Your settings (chosen library folders, chosen player and your email address) are stored on your device (on Windows in <code>%APPDATA%\foyer</code>; on Android in the app's own storage, which clearing the app's data removes). Deleting that folder removes them. The same folder holds the poster pictures and film details that were fetched from TMDB.</li>
+        <li>Your settings (chosen library folders, chosen player and your email address) are stored on your device (on Windows in <code>%APPDATA%\foyer</code>; on Android in the app's own storage, which clearing the app's data removes). Deleting that folder removes them. The same folder holds the poster pictures and film details that were fetched from TMDB, and the subtitles you picked with Find subtitles.</li>
+        <li>Downloaded videos are stored on your device until you delete them in Foyer (on Windows in <code>Videos\Foyer</code> unless you chose another folder; on Android in the app's own storage). Depending on your choice, Foyer can also delete a download after you watch it.</li>
+        <li>If you sign in to OpenSubtitles, its session is stored like your Google sign-in token and removed when you sign out of OpenSubtitles in Foyer.</li>
         <li>Asmit Labs runs no server for Foyer. There is no account with us, no database and no analytics.</li>
         <li>Foyer's web site has no cookies and no trackers.</li>
       </ul>

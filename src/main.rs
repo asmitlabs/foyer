@@ -1,14 +1,18 @@
 #![windows_subsystem = "windows"]
 
 mod auth;
+mod downloads;
 mod drive;
 mod hdr;
+mod langs;
+mod mediainfo;
 mod meta;
 mod mpvlib;
 mod player;
 mod progress;
 mod proxy;
 mod selftest;
+mod subs;
 
 use eframe::egui;
 use egui::{Color32, RichText};
@@ -52,6 +56,24 @@ struct Config {
     /// "auto", "always" or "off": when to use the HDR (mpv window) player. See docs/HDR.md.
     #[serde(default = "auto_hdr")]
     hdr_mode: String,
+    /// Audio and subtitle language picked per show, keyed by the show's folder id.
+    #[serde(default)]
+    show_langs: HashMap<String, langs::ShowLang>,
+    /// Where downloads are saved; empty means Videos\Foyer.
+    #[serde(default)]
+    download_dir: String,
+    /// What happens to a download once it has been watched: "keep", "ask" or "delete".
+    #[serde(default = "ask")]
+    after_watch: String,
+    /// OpenSubtitles account name and API host after signing in (the session token is in Credential Manager).
+    #[serde(default)]
+    os_user: String,
+    #[serde(default)]
+    os_base: String,
+}
+
+fn ask() -> String {
+    "ask".to_string()
 }
 
 fn auto_hdr() -> String {
@@ -71,7 +93,7 @@ const BUILTIN: &str = "Foyer player (built in)";
 
 impl Default for Config {
     fn default() -> Self {
-        Self { libraries: vec![], player: String::new(), custom_player: String::new(), email: String::new(), posters: true, volume: 100, sub_scale: 100, hdr_mode: auto_hdr() }
+        Self { libraries: vec![], player: String::new(), custom_player: String::new(), email: String::new(), posters: true, volume: 100, sub_scale: 100, hdr_mode: auto_hdr(), show_langs: HashMap::new(), download_dir: String::new(), after_watch: ask(), os_user: String::new(), os_base: String::new() }
     }
 }
 
@@ -155,6 +177,23 @@ enum Msg {
     Boot(bool),
     SignedIn(Result<String, String>),
     List(String, Result<Vec<drive::Item>, String>),
+    /// A folder's listing fetched to download its videos: (folder id, folder name, result).
+    FolderToDownload(String, String, Result<Vec<drive::Item>, String>),
+    /// OpenSubtitles sign-in finished: (user name, API host) or why not.
+    OsSignedIn(Result<(String, String), String>),
+}
+
+/// Videos waiting for the user's OK before they are queued for download, with their Drive folder.
+struct DlAsk {
+    items: Vec<(drive::Item, Vec<(String, String)>)>,
+    title: String,
+}
+
+/// Download actions from the right-click menu.
+enum DlReq {
+    One(drive::Item),
+    Folder(String, String),
+    Delete(String),
 }
 
 enum Nav {
@@ -201,8 +240,30 @@ struct App {
     hdr: Option<hdr::HdrPlayer>,
     /// Open this video in the HDR window as soon as the built-in player has finished closing (item, seconds).
     pending_hdr: Option<(drive::Item, f64)>,
-    /// Open this video in the built-in player again (HDR window failed), at this many seconds.
+    /// Open this video in the built-in player again (HDR player failed), at this many seconds.
     pending_sdr: Option<(drive::Item, f64)>,
+    /// Foyer's window handle (HWND): the HDR player draws inside it.
+    hwnd: Option<isize>,
+    /// Whether the HDR player put Foyer's window in full screen.
+    hdr_fullscreen: bool,
+    hdr_focused: bool,
+    downloads: downloads::Downloads,
+    show_downloads: bool,
+    dl_ask: Option<DlAsk>,
+    /// Downloads watched to the end, waiting for the player to close before "after watching" applies.
+    watched_dl: Vec<String>,
+    /// Downloads to offer deleting ("Ask me").
+    ask_delete: Vec<String>,
+    signing_out: bool,
+    dl_dir_edit: String,
+    finder: subs::Finder,
+    /// What the HDR player's search panel was last sent, so it is only sent when it changes.
+    find_sent: String,
+    os_dialog: bool,
+    os_user_edit: String,
+    os_pass_edit: String,
+    os_busy: bool,
+    os_msg: String,
     // posters
     has_tmdb: bool,
     req_tx: Sender<meta::Req>,
@@ -234,8 +295,11 @@ impl App {
                                 if e.contains("invalid_grant") {
                                     auth::secret_del("google");
                                     g.set_refresh(None);
+                                    false
+                                } else {
+                                    // Offline or Google unreachable: stay signed in, so downloads still play.
+                                    true
                                 }
-                                false
                             }
                         }
                     }
@@ -253,7 +317,15 @@ impl App {
         let (out_tx, out_rx) = channel();
         let gen = Arc::new(AtomicU64::new(0));
         let has_tmdb = meta::api_key().is_some();
+        let hwnd = {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            cc.window_handle().ok().and_then(|h| match h.as_raw() {
+                RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+                _ => None,
+            })
+        };
         meta::spawn_worker(req_rx, out_tx, gen.clone(), cc.egui_ctx.clone());
+        let downloads = downloads::Downloads::start(google.clone(), cc.egui_ctx.clone());
         Self {
             tx,
             rx,
@@ -283,6 +355,23 @@ impl App {
             hdr: None,
             pending_hdr: None,
             pending_sdr: None,
+            hwnd,
+            hdr_fullscreen: false,
+            hdr_focused: true,
+            downloads,
+            show_downloads: false,
+            dl_ask: None,
+            watched_dl: vec![],
+            ask_delete: vec![],
+            signing_out: false,
+            dl_dir_edit: String::new(),
+            finder: subs::Finder::default(),
+            find_sent: String::new(),
+            os_dialog: false,
+            os_user_edit: String::new(),
+            os_pass_edit: String::new(),
+            os_busy: false,
+            os_msg: String::new(),
             has_tmdb,
             req_tx,
             out_rx,
@@ -333,6 +422,8 @@ impl App {
     }
 
     fn sign_out(&mut self) {
+        self.downloads.set_account("");
+        self.show_downloads = false;
         auth::secret_del("google");
         self.google.set_refresh(None);
         self.cache.clear();
@@ -347,7 +438,34 @@ impl App {
     fn pump(&mut self, ctx: &egui::Context) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
-                Msg::Boot(ok) => self.stage = if ok { Stage::Ready } else { Stage::SignedOut },
+                Msg::Boot(ok) => {
+                    self.stage = if ok { Stage::Ready } else { Stage::SignedOut };
+                    if ok {
+                        self.downloads.set_account(&self.cfg.email);
+                    }
+                }
+                Msg::OsSignedIn(r) => {
+                    self.os_busy = false;
+                    self.os_pass_edit.clear();
+                    match r {
+                        Ok((user, base)) => {
+                            self.cfg.os_user = user;
+                            self.cfg.os_base = base;
+                            save_config(&self.cfg);
+                            self.os_msg.clear();
+                            self.os_dialog = false;
+                        }
+                        Err(e) => self.os_msg = e,
+                    }
+                }
+                Msg::FolderToDownload(id, name, r) => match r {
+                    Ok(v) => {
+                        let mut path = self.path.clone();
+                        path.push((id, name.clone()));
+                        self.ask_download(v.into_iter().filter(|i| i.is_video()).collect(), path, &name);
+                    }
+                    Err(e) => self.note = e,
+                },
                 Msg::SignedIn(r) => {
                     self.busy = false;
                     match r {
@@ -356,6 +474,7 @@ impl App {
                                 self.cfg.email = email;
                                 save_config(&self.cfg);
                             }
+                            self.downloads.set_account(&self.cfg.email);
                             self.stage = Stage::Ready;
                         }
                         Err(e) => self.err = e,
@@ -404,6 +523,14 @@ impl App {
         p
     }
 
+    /// Where a video plays from: the downloaded file when there is one, otherwise the streaming link.
+    fn media_url(&self, item: &drive::Item) -> String {
+        if let Some(f) = self.downloads.local_file(&item.id) {
+            return f;
+        }
+        self.proxy.as_ref().map(|p| p.url(&item.id, &item.name)).unwrap_or_default()
+    }
+
     fn play(&mut self, item: &drive::Item, which: Option<(String, String)>) {
         if self.player.is_some() || self.closing.is_some() || self.hdr.is_some() {
             self.note = "Please wait a moment, the player is closing.".into();
@@ -423,7 +550,7 @@ impl App {
                 }
             }
         }
-        let url = self.proxy.as_ref().map(|p| p.url(&item.id, &item.name)).unwrap_or_default();
+        let url = self.media_url(item);
         if pname == BUILTIN {
             let mode = hdr::HdrMode::parse(&self.cfg.hdr_mode);
             let resume = self.progress.resume_point(&item.id);
@@ -452,81 +579,230 @@ impl App {
         self.launch(&pname, &exe, &url, &item.name);
     }
 
+    /// mpv per-file options for a video of the folder being played: the show's remembered languages, and subtitle
+    /// files that sit next to the video on Drive.
+    fn file_options(&self, item: &drive::Item) -> String {
+        let l = langs::show_key(&self.player_path).and_then(|k| self.cfg.show_langs.get(&k).cloned()).unwrap_or_default();
+        let mut opts = vec![langs::load_options(&l)];
+        let folder = self.player_path.last().and_then(|p| self.cache.get(&p.0));
+        let mut files: Vec<String> = vec![];
+        if let (Some(folder), Some(px)) = (folder, self.proxy.as_ref()) {
+            files.extend(subs::sidecars(item, folder).iter().map(|s| px.url(&s.id, &s.name)));
+        }
+        // Subtitles found online earlier for this video.
+        files.extend(subs::cached(&item.id));
+        opts.push(subs::load_option(&files));
+        opts.retain(|o| !o.is_empty());
+        opts.join(",")
+    }
+
+    /// Starts a subtitle search for `item` (OpenSubtitles first, SubDL as the fallback).
+    fn find_subs(&mut self, item: &drive::Item) {
+        let remembered = langs::show_key(&self.player_path).and_then(|k| self.cfg.show_langs.get(&k).map(|l| l.sub.clone())).unwrap_or_default();
+        let t = subs::Target {
+            id: item.id.clone(),
+            name: item.name.clone(),
+            size: item.size,
+            local: self.downloads.local_file(&item.id),
+            folder: self.player_path.last().map(|p| p.1.clone()).unwrap_or_default(),
+            remembered,
+        };
+        self.finder.search(t, self.google.clone(), self.cfg.os_user.clone(), self.cfg.os_base.clone());
+    }
+
+    fn pick_sub(&mut self, n: usize) {
+        self.finder.pick(n, self.google.clone(), self.cfg.os_user.clone(), self.cfg.os_base.clone());
+    }
+
+    /// The HDR player's current video.
+    fn hdr_item(&self) -> Option<drive::Item> {
+        let h = self.hdr.as_ref()?;
+        self.playlist.get(h.index()).cloned().or_else(|| self.player_item.clone())
+    }
+
+    /// Remembers a language picked by hand for the show that is playing.
+    fn remember_lang(&mut self, audio: Option<&str>, sub: Option<&str>) {
+        let Some(k) = langs::show_key(&self.player_path) else { return };
+        let old = self.cfg.show_langs.get(&k).cloned().unwrap_or_default();
+        let new = langs::merge(&old, audio, sub);
+        if new != old {
+            self.cfg.show_langs.insert(k, new);
+            save_config(&self.cfg);
+        }
+    }
+
     fn start_sdr(&mut self, item: &drive::Item, resume: f64, probe: bool, url: &str) -> Result<(), String> {
-        let mut p = player::Player::new(&self.egui_ctx, url, &item.name, self.cfg.volume as f64, self.cfg.sub_scale as f64 / 100.0, resume)?;
+        let opts = self.file_options(item);
+        let mut p = player::Player::new(&self.egui_ctx, url, &item.name, self.cfg.volume as f64, self.cfg.sub_scale as f64 / 100.0, resume, &opts)?;
         p.probe_hdr = probe;
         self.player = Some(p);
         self.player_item = Some(item.clone());
         Ok(())
     }
 
-    /// Opens `item` (and its folder as a playlist) in the HDR window. False means it could not start; the note says why.
+    /// Opens `item` (and its folder as a playlist) in the HDR player. False means it could not start; the note says why.
     fn start_hdr(&mut self, item: &drive::Item, start: f64) -> bool {
-        let (urls, pos): (Vec<String>, usize) = match (self.proxy.as_ref(), self.playlist.iter().position(|i| i.id == item.id)) {
-            (Some(px), Some(pos)) => (self.playlist.iter().map(|i| px.url(&i.id, &i.name)).collect(), pos),
-            (Some(px), None) => (vec![px.url(&item.id, &item.name)], 0),
-            _ => return false,
+        if self.proxy.is_none() {
+            return false;
+        }
+        let pos = match self.playlist.iter().position(|i| i.id == item.id) {
+            Some(p) => p,
+            None => {
+                self.playlist = vec![item.clone()];
+                0
+            }
         };
-        match hdr::HdrPlayer::new(&self.egui_ctx, &urls, pos, &item.name, self.cfg.volume as f64, self.cfg.sub_scale as f64 / 100.0, start) {
+        self.playlist_pos = pos;
+        let list = self.playlist.clone();
+        let urls: Vec<(String, String)> = list.iter().map(|i| (self.media_url(i), self.file_options(i))).collect();
+        match hdr::HdrPlayer::new(&self.egui_ctx, self.hwnd, &urls, pos, self.cfg.volume as f64, self.cfg.sub_scale as f64 / 100.0, start) {
             Ok(h) => {
+                if subs::can_find() {
+                    h.set("user-data/foyer/can-find", "yes");
+                }
+                self.find_sent.clear();
                 self.hdr = Some(h);
                 self.player_item = Some(item.clone());
                 self.note.clear();
                 true
             }
             Err(e) => {
-                self.note = format!("The HDR window is not available ({}). Using the built-in player.", e);
+                self.note = format!("The HDR player is not available ({}). Using the SDR player.", e);
                 false
             }
         }
     }
 
-    /// Runs once per frame while the HDR window is open (or a hand-over between players is waiting).
+    /// Runs once per frame while the HDR player is open (or a hand-over between players is waiting). mpv draws the
+    /// video and the controls in its own child window over Foyer's, so Foyer only shows a backdrop under it.
     fn hdr_tick(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let msg = self.hdr.as_mut().and_then(|h| h.poll());
+        self.record_hdr_progress(false);
         match msg {
             Some(hdr::HdrMsg::Closed) => {
+                self.record_hdr_progress(true);
                 if let Some(h) = self.hdr.take() {
                     self.cfg.volume = h.volume().round().clamp(0.0, 130.0) as u32;
                     self.cfg.sub_scale = (h.sub_scale() * 100.0).round().clamp(30.0, 400.0) as u32;
                     save_config(&self.cfg);
                 }
                 self.player_item = None;
+                self.set_hdr_fullscreen(ctx, false);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
             Some(hdr::HdrMsg::Failed(e)) => {
                 let pos = self.hdr.as_ref().map(|h| h.position()).unwrap_or(0.0);
                 self.hdr = None;
-                self.note = format!("The HDR window could not show video ({}). Using the built-in player.", e);
+                self.set_hdr_fullscreen(ctx, false);
+                self.note = format!("The HDR player could not show video ({}). Using the SDR player.", e);
                 if let Some(it) = self.player_item.take() {
                     self.pending_sdr = Some((it, pos));
                 }
             }
+            Some(hdr::HdrMsg::ToggleFullscreen) => {
+                let on = !self.hdr_fullscreen;
+                self.set_hdr_fullscreen(ctx, on);
+            }
+            Some(hdr::HdrMsg::Escape) => self.set_hdr_fullscreen(ctx, false),
+            Some(hdr::HdrMsg::Picked(a, s)) => self.remember_lang(Some(&a), Some(&s)),
+            Some(hdr::HdrMsg::Find) => {
+                if let Some(it) = self.hdr_item() {
+                    self.find_subs(&it);
+                }
+            }
+            Some(hdr::HdrMsg::FindPick(n)) => self.pick_sub(n),
+            Some(hdr::HdrMsg::FindClose) => self.finder.close(),
             None => {}
         }
-        let Some(h) = self.hdr.as_ref() else { return };
-        let mut back = false;
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space((ui.available_height() * 0.3).max(20.0));
-                ui.label(RichText::new(h.title.clone()).size(20.0).strong().color(PAPER));
-                ui.add_space(6.0);
-                let line = if h.display_hdr { "Playing in the HDR window. HDR videos are sent to your display as HDR." } else { "Playing in the HDR window. Windows HDR is off, so HDR videos are tone-mapped to SDR." };
-                ui.label(RichText::new(line).color(MUTED));
-                ui.label(RichText::new("Controls are in that window: Space pause, F full screen, < and > or Page Up / Page Down previous / next episode, [ and ] subtitle size, Q close.").size(12.0).color(DIM));
-                ui.add_space(14.0);
-                if ui.button("Close the HDR window").clicked() {
-                    back = true;
+        // The subtitle search panel, drawn by the HDR player's script.
+        let cur = self.hdr_item().map(|i| i.id).unwrap_or_default();
+        let v = self.finder.view();
+        let text = if v.open && v.video_id == cur {
+            let mut lines = vec![if v.busy { "busy".to_string() } else { String::new() }, v.note.replace('\n', " ")];
+            lines.extend(v.results.iter().take(12).map(|r| r.label()));
+            lines.join("\n")
+        } else {
+            String::new()
+        };
+        if let Some(l) = self.finder.take_loaded() {
+            if l.video_id == cur {
+                if let Some(h) = self.hdr.as_ref() {
+                    h.command(&["sub-add", &l.path, "select", &l.title, &l.lang]);
                 }
-            });
-        });
-        if back {
-            h.close();
+                let lang = l.lang.clone();
+                self.remember_lang(None, Some(&lang));
+            }
         }
-        ctx.request_repaint_after(std::time::Duration::from_millis(300));
+        let Some(h) = self.hdr.as_ref() else { return };
+        if text != self.find_sent {
+            h.set("user-data/foyer/find", &text);
+            self.find_sent = text;
+        }
+        // Clicking Foyer's title bar or switching back to it gives Foyer the keyboard; hand it back to mpv.
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.hdr_focused {
+            h.focus();
+        }
+        self.hdr_focused = focused;
+        let shown = h.shown();
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ui, |ui| {
+            if !shown {
+                ui.centered_and_justified(|ui| ui.label(RichText::new("Opening...").size(20.0).color(PAPER)));
+            }
+        });
+        ctx.request_repaint_after(std::time::Duration::from_millis(if shown { 250 } else { 50 }));
     }
 
-    /// Hands over between the built-in player and the HDR window once the old one has finished closing.
+    fn set_hdr_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        if self.hdr_fullscreen == on {
+            return;
+        }
+        self.hdr_fullscreen = on;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+        if let Some(h) = self.hdr.as_ref() {
+            h.set("user-data/foyer/fullscreen", if on { "yes" } else { "no" });
+        }
+    }
+
+    /// Saves progress for the HDR player's current video (every few seconds, or now with `force`), and marks the
+    /// ones it played to the end as watched.
+    fn record_hdr_progress(&mut self, force: bool) {
+        let Some(h) = self.hdr.as_ref() else { return };
+        let mut watched = vec![];
+        for (i, really) in h.take_finished() {
+            if let Some(it) = self.playlist.get(i) {
+                self.progress.mark_watched(&it.id, &it.name, &it.mime, it.size, &self.player_path);
+                if really {
+                    watched.push(it.id.clone());
+                }
+            }
+        }
+        if force && h.really_watched_now() {
+            if let Some((i, _, _)) = h.progress() {
+                if let Some(it) = self.playlist.get(i) {
+                    watched.push(it.id.clone());
+                }
+            }
+        }
+        for id in watched {
+            self.watched_download(&id);
+        }
+        let Some(h) = self.hdr.as_ref() else { return };
+        if force || self.progress_saved.elapsed() >= std::time::Duration::from_secs(5) {
+            if let Some((i, pos, dur)) = h.progress() {
+                let it = if self.playlist.is_empty() { self.player_item.clone() } else { self.playlist.get(i).cloned() };
+                if let Some(it) = it {
+                    if pos >= 5.0 {
+                        self.progress.record(&it.id, &it.name, &it.mime, it.size, &self.player_path, pos, dur, false);
+                    }
+                }
+            }
+            self.progress.save_if_dirty();
+            self.progress_saved = std::time::Instant::now();
+        }
+    }
+
+    /// Hands over between the SDR player and the HDR player once the old one has finished closing.
     fn run_pending(&mut self) {
         if self.player.is_some() || self.closing.is_some() || self.hdr.is_some() {
             return;
@@ -537,7 +813,7 @@ impl App {
             }
         }
         if let Some((item, pos)) = self.pending_sdr.take() {
-            let url = self.proxy.as_ref().map(|p| p.url(&item.id, &item.name)).unwrap_or_default();
+            let url = self.media_url(&item);
             let note = self.note.clone();
             match self.start_sdr(&item, pos, false, &url) {
                 Ok(()) => {
@@ -590,11 +866,13 @@ impl App {
             return;
         }
         self.record_progress();
+        self.note_watched_download();
         let item = self.playlist[to as usize].clone();
         let start = self.progress.resume_point(&item.id);
-        let url = self.proxy.as_ref().map(|p| p.url(&item.id, &item.name)).unwrap_or_default();
+        let url = self.media_url(&item);
+        let opts = self.file_options(&item);
         let ok = match self.player.as_mut() {
-            Some(p) => p.switch_to(&url, &item.name, start),
+            Some(p) => p.switch_to(&url, &item.name, start, &opts),
             None => return,
         };
         match ok {
@@ -620,7 +898,7 @@ impl App {
                 }
             }
         }
-        let url = self.proxy.as_ref().map(|p| p.url(&item.id, &item.name)).unwrap_or_default();
+        let url = self.media_url(item);
         let before = prefix.or_else(|| if self.note.is_empty() { None } else { Some(self.note.clone()) });
         self.launch(&pname, &exe, &url, &item.name);
         if let Some(b) = before {
@@ -645,9 +923,71 @@ impl App {
         }
     }
 
+    /// Remembers that the SDR player's video was a download watched to the end, for "after watching".
+    fn note_watched_download(&mut self) {
+        let watched = self.player.as_ref().map(|p| p.really_watched()).unwrap_or(false);
+        if let (true, Some(it)) = (watched, self.player_item.as_ref()) {
+            self.watched_download(&it.id.clone());
+        }
+    }
+
+    fn watched_download(&mut self, id: &str) {
+        if self.downloads.local_file(id).is_some() && !self.watched_dl.iter().any(|w| w == id) {
+            self.watched_dl.push(id.to_string());
+        }
+    }
+
+    /// Applies "after watching" once no player has the files open: deletes them, or asks.
+    fn after_watching(&mut self) {
+        if self.player.is_some() || self.closing.is_some() || self.hdr.is_some() || self.watched_dl.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = self.watched_dl.drain(..).collect();
+        match self.cfg.after_watch.as_str() {
+            "delete" => {
+                let names: Vec<String> = ids.iter().filter_map(|id| self.downloads.get(id)).map(|d| d.name).collect();
+                for id in &ids {
+                    self.downloads.remove(id);
+                }
+                if !names.is_empty() {
+                    self.note = format!("Deleted the download of {} after watching.", names.join(", "));
+                }
+            }
+            "ask" => {
+                for id in ids {
+                    if !self.ask_delete.contains(&id) {
+                        self.ask_delete.push(id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Download folder from the settings, or Videos\Foyer.
+    fn download_dir(&self) -> std::path::PathBuf {
+        let d = self.cfg.download_dir.trim();
+        if d.is_empty() {
+            downloads::default_dir()
+        } else {
+            std::path::PathBuf::from(d)
+        }
+    }
+
+    /// Shows the "download these?" dialog with the size and free space, or says why they cannot be downloaded.
+    fn ask_download(&mut self, items: Vec<drive::Item>, path: Vec<(String, String)>, title: &str) {
+        let items: Vec<(drive::Item, Vec<(String, String)>)> = items.into_iter().filter(|i| self.downloads.get(&i.id).is_none()).map(|i| (i, path.clone())).collect();
+        if items.is_empty() {
+            self.note = "Those videos are already in your downloads.".into();
+            return;
+        }
+        self.dl_ask = Some(DlAsk { items, title: title.to_string() });
+    }
+
     /// Leaves the built-in player; with `external` set, also opens the same video in an external player.
     fn end_player(&mut self, ctx: &egui::Context, external: Option<String>) {
         self.record_progress();
+        self.note_watched_download();
         if let Some(mut p) = self.player.take() {
             self.cfg.volume = p.volume().round().clamp(0.0, 130.0) as u32;
             self.cfg.sub_scale = (p.sub_scale() * 100.0).round().clamp(30.0, 400.0) as u32;
@@ -717,6 +1057,10 @@ impl App {
         let cont = if at_home_now { self.progress.continue_list() } else { vec![] };
         let players = self.players();
         let libs = self.cfg.libraries.clone();
+        let mut dl_req: Option<DlReq> = None;
+        let dl_list = self.downloads.list();
+        let dl_ids: HashSet<String> = dl_list.iter().map(|d| d.id.clone()).collect();
+        let dl_active = self.downloads.active_count();
         let at_home = self.path.is_empty();
 
         // The items to show, after the filter box.
@@ -772,6 +1116,10 @@ impl App {
                 }
                 if ui.button("Refresh").clicked() {
                     nav = Some(Nav::Refresh);
+                }
+                let dl_label = if dl_active > 0 { format!("Downloads ({})", dl_active) } else { "Downloads".to_string() };
+                if ui.button(dl_label).clicked() {
+                    self.show_downloads = true;
                 }
                 if self.loading.contains(&key) {
                     ui.spinner();
@@ -839,6 +1187,10 @@ impl App {
                 if sel != cur {
                     self.cfg.hdr_mode = sel.key().to_string();
                     save_config(&self.cfg);
+                }
+                if !subs::opensubtitles_key().is_empty() && ui.button("Subtitle account").on_hover_text("Sign in to OpenSubtitles for more subtitle downloads a day").clicked() {
+                    self.os_dialog = true;
+                    self.os_msg.clear();
                 }
                 ui.label(RichText::new(self.note.clone()).color(MUTED));
             });
@@ -921,7 +1273,7 @@ impl App {
                                 }
                             }
                             let st = self.progress.state(&it.id);
-                            resp.context_menu(|ui| item_menu(ui, it, &players, &libs, &mut nav, &mut play_with, st, &mut mark));
+                            resp.context_menu(|ui| item_menu(ui, it, &players, &libs, &mut nav, &mut play_with, st, &mut mark, dl_ids.contains(&it.id), &mut dl_req));
                         }
                     });
                     if rows.is_empty() && !self.loading.contains(&key) && !self.errors.contains_key(&key) {
@@ -973,6 +1325,10 @@ impl App {
                                             }
                                             progress::State::New => {}
                                         }
+                                        if let Some(d) = dl_list.iter().find(|d| d.id == it.id) {
+                                            let t = if d.status == downloads::Status::Done && !d.missing() { "Downloaded".to_string() } else { d.status_text() };
+                                            ui.label(RichText::new(t).size(11.0).color(MUTED));
+                                        }
                                     }
                                     r
                                 })
@@ -988,7 +1344,7 @@ impl App {
                                 }
                             }
                             let st = self.progress.state(&it.id);
-                            r.context_menu(|ui| item_menu(ui, it, &players, &libs, &mut nav, &mut play_with, st, &mut mark));
+                            r.context_menu(|ui| item_menu(ui, it, &players, &libs, &mut nav, &mut play_with, st, &mut mark, dl_ids.contains(&it.id), &mut dl_req));
                             ui.label(if it.is_dir() { String::new() } else { human(it.size) });
                             if at_home {
                                 ui.label(RichText::new(it.section.clone()).color(MUTED));
@@ -1016,6 +1372,32 @@ impl App {
                 self.progress.mark_unwatched(&it.id);
             }
             self.progress.save_if_dirty();
+        }
+        match dl_req {
+            Some(DlReq::One(it)) => {
+                let p = self.path.clone();
+                let t = it.name.clone();
+                self.ask_download(vec![it], p, &t);
+            }
+            Some(DlReq::Folder(id, name)) => match self.cache.get(&id) {
+                Some(v) => {
+                    let mut path = self.path.clone();
+                    path.push((id.clone(), name.clone()));
+                    let v: Vec<drive::Item> = v.iter().filter(|i| i.is_video()).cloned().collect();
+                    self.ask_download(v, path, &name);
+                }
+                None => {
+                    self.note = format!("Looking at the videos in {}...", name);
+                    let (tx, ctx2, g) = (self.tx.clone(), ctx.clone(), self.google.clone());
+                    std::thread::spawn(move || {
+                        let r = g.access_token().and_then(|t| drive::children(&t, &id));
+                        let _ = tx.send(Msg::FolderToDownload(id, name, r));
+                        ctx2.request_repaint();
+                    });
+                }
+            },
+            Some(DlReq::Delete(id)) => self.downloads.remove(&id),
+            None => {}
         }
         if let Some((id, e)) = resume {
             self.path = e.path.clone();
@@ -1050,7 +1432,13 @@ impl App {
                 self.cache.remove(&key);
                 self.errors.remove(&key);
             }
-            Some(Nav::SignOut) => self.sign_out(),
+            Some(Nav::SignOut) => {
+                if self.downloads.list().is_empty() {
+                    self.sign_out();
+                } else {
+                    self.signing_out = true;
+                }
+            }
             Some(Nav::AddLibrary(id, name)) => {
                 self.cfg.libraries.push((id, name));
                 save_config(&self.cfg);
@@ -1064,12 +1452,342 @@ impl App {
             None => {}
         }
     }
+    fn view_downloads(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let list = self.downloads.list();
+        let dir = self.download_dir();
+        if self.dl_dir_edit.is_empty() {
+            self.dl_dir_edit = dir.to_string_lossy().into_owned();
+        }
+        let mut act: Option<(&'static str, String)> = None;
+        let mut play: Option<downloads::Dl> = None;
+        egui::Panel::top("dl-nav").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add(egui::Image::new(egui::load::SizedTexture::new(self.logo.id(), egui::vec2(24.0, 24.0))));
+                ui.label(RichText::new("Downloads").strong().size(18.0));
+                ui.separator();
+                if ui.button("Back to the library").clicked() {
+                    self.show_downloads = false;
+                }
+            });
+            ui.add_space(4.0);
+        });
+        egui::Panel::bottom("dl-status").show(ui, |ui| {
+            ui.add_space(3.0);
+            ui.label(RichText::new(self.note.clone()).color(MUTED));
+            ui.add_space(3.0);
+        });
+        egui::CentralPanel::default().show(ui, |ui| {
+            let used = self.downloads.used_bytes();
+            let space = match downloads::disk_space(&dir) {
+                Some((free, _)) => format!("{} free on that drive.", downloads::human(free)),
+                None => String::new(),
+            };
+            ui.label(RichText::new(format!("Foyer's downloads use {}. {}", downloads::human(used), space)).color(PAPER));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Save new downloads to:").color(MUTED));
+                ui.add(egui::TextEdit::singleline(&mut self.dl_dir_edit).desired_width(360.0));
+                if ui.button("Use this folder").clicked() {
+                    let p = std::path::PathBuf::from(self.dl_dir_edit.trim());
+                    match std::fs::create_dir_all(&p) {
+                        Ok(()) => {
+                            self.cfg.download_dir = if p == downloads::default_dir() { String::new() } else { p.to_string_lossy().into_owned() };
+                            save_config(&self.cfg);
+                            self.note = "New downloads go to that folder. Downloads already saved stay where they are.".into();
+                        }
+                        Err(e) => self.note = format!("Could not use that folder ({}).", e),
+                    }
+                }
+                if ui.button("Open folder").clicked() {
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = Command::new("explorer").arg(&dir).spawn();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("After watching a download:").color(MUTED));
+                let label = |k: &str| match k {
+                    "keep" => "Keep it",
+                    "delete" => "Delete it",
+                    _ => "Ask me",
+                };
+                let cur = self.cfg.after_watch.clone();
+                let mut sel = cur.clone();
+                egui::ComboBox::from_id_salt("after-watch").selected_text(label(&cur)).show_ui(ui, |ui| {
+                    for k in ["keep", "ask", "delete"] {
+                        ui.selectable_value(&mut sel, k.to_string(), label(k));
+                    }
+                });
+                if sel != cur {
+                    self.cfg.after_watch = sel;
+                    save_config(&self.cfg);
+                }
+                let watched: Vec<&downloads::Dl> = list.iter().filter(|d| d.status == downloads::Status::Done && self.progress.state(&d.id) == progress::State::Watched).collect();
+                if !watched.is_empty() {
+                    let size: u64 = watched.iter().map(|d| d.size.max(0) as u64).sum();
+                    if ui.button(format!("Delete watched ({}, {})", watched.len(), downloads::human(size))).clicked() {
+                        act = Some(("delete-watched", String::new()));
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            ui.separator();
+            if list.is_empty() {
+                ui.add_space(8.0);
+                ui.label("Nothing downloaded yet. Right-click a video and choose Download, or a folder and choose Download videos in this folder.");
+                return;
+            }
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                egui::Grid::new("downloads").striped(true).num_columns(4).min_col_width(80.0).show(ui, |ui| {
+                    for d in &list {
+                        let watched = self.progress.state(&d.id) == progress::State::Watched;
+                        ui.label(if watched { format!("{}  (watched)", d.name) } else { d.name.clone() });
+                        ui.label(human(d.size));
+                        ui.horizontal(|ui| {
+                            if matches!(d.status, downloads::Status::Active | downloads::Status::Paused) && d.size > 0 {
+                                ui.add(egui::ProgressBar::new((d.done as f64 / d.size as f64).clamp(0.0, 1.0) as f32).desired_width(120.0));
+                            }
+                            let c = if matches!(d.status, downloads::Status::Failed | downloads::Status::Full) || d.missing() { WARN } else { MUTED };
+                            ui.label(RichText::new(d.status_text()).color(c));
+                        });
+                        ui.horizontal(|ui| {
+                            use downloads::Status as S;
+                            match d.status {
+                                S::Done if d.missing() => {
+                                    if ui.button("Download again").clicked() {
+                                        act = Some(("resume", d.id.clone()));
+                                    }
+                                }
+                                S::Done => {
+                                    if ui.add(egui::Button::new(RichText::new("Play").color(INK).strong()).fill(AMBER)).clicked() {
+                                        play = Some(d.clone());
+                                    }
+                                }
+                                S::Queued | S::Active | S::Waiting => {
+                                    if ui.button("Pause").clicked() {
+                                        act = Some(("pause", d.id.clone()));
+                                    }
+                                }
+                                S::Paused | S::Full => {
+                                    if ui.button("Resume").clicked() {
+                                        act = Some(("resume", d.id.clone()));
+                                    }
+                                }
+                                S::Failed => {
+                                    if ui.button("Retry").clicked() {
+                                        act = Some(("resume", d.id.clone()));
+                                    }
+                                }
+                                S::Removing => {}
+                            }
+                            if d.status != downloads::Status::Removing && ui.button("Delete").clicked() {
+                                act = Some(("delete", d.id.clone()));
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+        match act {
+            Some(("pause", id)) => self.downloads.pause(&id),
+            Some(("resume", id)) => self.downloads.resume(&id),
+            Some(("delete", id)) => self.downloads.remove(&id),
+            Some(("delete-watched", _)) => {
+                for d in list.iter().filter(|d| d.status == downloads::Status::Done && self.progress.state(&d.id) == progress::State::Watched) {
+                    self.downloads.remove(&d.id);
+                }
+            }
+            _ => {}
+        }
+        if let Some(d) = play {
+            self.path = d.path.clone();
+            self.left_folder();
+            let k = self.cur_key();
+            self.ensure(ctx, &k);
+            let it = drive::Item { id: d.id, name: d.name, mime: d.mime, size: d.size, ..Default::default() };
+            self.play(&it, None);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+    }
+
+    /// The small windows that ask before something happens to downloads.
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(ask) = self.dl_ask.as_ref() {
+            let size: u64 = ask.items.iter().map(|(i, _)| i.size.max(0) as u64).sum();
+            let unknown = ask.items.iter().any(|(i, _)| i.size < 0);
+            let dir = self.download_dir();
+            let fit = downloads::disk_space(&dir).map(|(free, total)| (free, downloads::fits(size, self.downloads.queued_bytes(), free, total)));
+            let mut answer: Option<bool> = None;
+            egui::Modal::new(egui::Id::unique("foyer-dl-ask")).show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.label(RichText::new(format!("Download {}?", ask.title)).strong().size(16.0));
+                ui.add_space(6.0);
+                let what = if ask.items.len() == 1 { downloads::human(size) } else { format!("{} videos, {} in all", ask.items.len(), downloads::human(size)) };
+                ui.label(if unknown { format!("{} (Drive does not say how big some of them are)", what) } else { what });
+                let ok = match &fit {
+                    Some((free, Ok(()))) => {
+                        ui.label(RichText::new(format!("{} free on that drive.", downloads::human(*free))).color(MUTED));
+                        true
+                    }
+                    Some((_, Err((need, avail)))) => {
+                        ui.colored_label(WARN, format!("Not enough space: this needs {} with the downloads already waiting, and {} is free (Foyer leaves some room for Windows).", downloads::human(*need), downloads::human(*avail)));
+                        false
+                    }
+                    None => true,
+                };
+                ui.label(RichText::new(format!("Saved to {}", dir.display())).size(12.0).color(DIM));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(ok, egui::Button::new(RichText::new("Download").color(INK).strong()).fill(AMBER)).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            if let Some(yes) = answer {
+                let ask = self.dl_ask.take();
+                if let (true, Some(a)) = (yes, ask) {
+                    match self.downloads.add(&a.items, &dir) {
+                        Ok(n) => self.note = format!("Downloading {} video{}. Progress is under Downloads.", n, if n == 1 { "" } else { "s" }),
+                        Err(e) => self.note = e,
+                    }
+                }
+            }
+        } else if let Some(id) = self.ask_delete.first().cloned() {
+            match self.downloads.get(&id) {
+                None => {
+                    self.ask_delete.remove(0);
+                }
+                Some(d) => {
+                    let mut answer: Option<bool> = None;
+                    egui::Modal::new(egui::Id::unique("foyer-ask-delete")).show(ctx, |ui| {
+                        ui.set_max_width(420.0);
+                        ui.label(RichText::new(format!("You finished {}", d.name)).strong().size(16.0));
+                        ui.add_space(6.0);
+                        ui.label(format!("Delete the download to free {}?", downloads::human(d.size.max(0) as u64)));
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.add(egui::Button::new(RichText::new("Delete").color(INK).strong()).fill(AMBER)).clicked() {
+                                answer = Some(true);
+                            }
+                            if ui.button("Keep").clicked() {
+                                answer = Some(false);
+                            }
+                        });
+                    });
+                    if let Some(del) = answer {
+                        self.ask_delete.remove(0);
+                        if del {
+                            self.downloads.remove(&id);
+                        }
+                    }
+                }
+            }
+        } else if self.os_dialog {
+            let signed_in = auth::secret_get("opensubtitles").is_some() && !self.cfg.os_user.is_empty();
+            let mut close = false;
+            let mut sign_in = false;
+            egui::Modal::new(egui::Id::unique("foyer-os-account")).show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.label(RichText::new("OpenSubtitles account").strong().size(16.0));
+                ui.add_space(6.0);
+                if signed_in {
+                    ui.label(format!("Signed in as {}.", self.cfg.os_user));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Sign out").clicked() {
+                            subs::os_sign_out();
+                            self.cfg.os_user.clear();
+                            self.cfg.os_base.clear();
+                            save_config(&self.cfg);
+                        }
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                } else {
+                    ui.label("Find subtitles works without an account, with a few downloads a day. Signing in to your own OpenSubtitles account gives you more. Foyer keeps only the sign-in session, not your password.");
+                    ui.add_space(6.0);
+                    ui.add(egui::TextEdit::singleline(&mut self.os_user_edit).hint_text("Username").desired_width(260.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.os_pass_edit).password(true).hint_text("Password").desired_width(260.0));
+                    if !self.os_msg.is_empty() {
+                        ui.colored_label(WARN, &self.os_msg);
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let ready = !self.os_busy && !self.os_user_edit.trim().is_empty() && !self.os_pass_edit.is_empty();
+                        if ui.add_enabled(ready, egui::Button::new(RichText::new("Sign in").color(INK).strong()).fill(AMBER)).clicked() {
+                            sign_in = true;
+                        }
+                        if self.os_busy {
+                            ui.spinner();
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                }
+            });
+            if sign_in {
+                self.os_busy = true;
+                self.os_msg.clear();
+                let (tx, ctx2, user, pass) = (self.tx.clone(), ctx.clone(), self.os_user_edit.trim().to_string(), self.os_pass_edit.clone());
+                std::thread::spawn(move || {
+                    let r = subs::os_sign_in(&user, &pass).map(|base| (user, base));
+                    let _ = tx.send(Msg::OsSignedIn(r));
+                    ctx2.request_repaint();
+                });
+            }
+            if close {
+                self.os_dialog = false;
+                self.os_pass_edit.clear();
+            }
+        } else if self.signing_out {
+            let mut answer: Option<Option<bool>> = None;
+            egui::Modal::new(egui::Id::unique("foyer-sign-out")).show(ctx, |ui| {
+                ui.set_max_width(440.0);
+                ui.label(RichText::new("Delete the downloads saved with this account?").strong().size(16.0));
+                ui.add_space(6.0);
+                ui.label("Kept downloads stay on this PC and show again when you sign in with this account. Other accounts don't see them.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Delete them and sign out").clicked() {
+                        answer = Some(Some(true));
+                    }
+                    if ui.button("Keep them and sign out").clicked() {
+                        answer = Some(Some(false));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(None);
+                    }
+                });
+            });
+            if let Some(a) = answer {
+                self.signing_out = false;
+                if let Some(del) = a {
+                    if del {
+                        self.downloads.remove_all();
+                    }
+                    self.sign_out();
+                }
+            }
+        }
+    }
+
 }
 
-fn item_menu(ui: &mut egui::Ui, it: &drive::Item, players: &[(String, String)], libs: &[(String, String)], nav: &mut Option<Nav>, play_with: &mut PlayWith, state: progress::State, mark: &mut Option<(drive::Item, bool)>) {
+#[allow(clippy::too_many_arguments)]
+fn item_menu(ui: &mut egui::Ui, it: &drive::Item, players: &[(String, String)], libs: &[(String, String)], nav: &mut Option<Nav>, play_with: &mut PlayWith, state: progress::State, mark: &mut Option<(drive::Item, bool)>, downloaded: bool, dl: &mut Option<DlReq>) {
     if it.is_dir() {
         if ui.button("Open").clicked() {
             *nav = Some(Nav::Into(it.id.clone(), it.name.clone()));
+            ui.close();
+        }
+        if it.id != "root" && ui.button("Download videos in this folder").clicked() {
+            *dl = Some(DlReq::Folder(it.id.clone(), it.name.clone()));
             ui.close();
         }
         if it.id != "root" {
@@ -1091,6 +1809,15 @@ fn item_menu(ui: &mut egui::Ui, it: &drive::Item, players: &[(String, String)], 
             }
         }
         ui.separator();
+        if downloaded {
+            if ui.button("Delete download").clicked() {
+                *dl = Some(DlReq::Delete(it.id.clone()));
+                ui.close();
+            }
+        } else if ui.button("Download").clicked() {
+            *dl = Some(DlReq::One(it.clone()));
+            ui.close();
+        }
         if state == progress::State::Watched {
             if ui.button("Mark as not watched").clicked() {
                 *mark = Some((it.clone(), false));
@@ -1160,12 +1887,41 @@ impl eframe::App for App {
                 }
             }
         }
+        if let Some((kind, lang)) = self.player.as_mut().and_then(|p| p.take_lang_pick()) {
+            match kind {
+                player::Kind::Audio => self.remember_lang(Some(&lang), None),
+                player::Kind::Sub => self.remember_lang(None, Some(&lang)),
+            }
+        }
+        if let Some(l) = self.finder.take_loaded() {
+            if self.player_item.as_ref().map(|i| i.id == l.video_id).unwrap_or(false) {
+                if let Some(p) = self.player.as_mut() {
+                    p.add_sub(&l.path, &l.title, &l.lang);
+                }
+                let lang = l.lang.clone();
+                self.remember_lang(None, Some(&lang));
+            }
+        }
+        let find_view = self.finder.view();
+        let cur_id = self.player_item.as_ref().map(|i| i.id.clone()).unwrap_or_default();
         if let Some(p) = self.player.as_mut() {
+            p.can_find = subs::can_find();
+            p.find = if find_view.video_id == cur_id { Some(find_view) } else { None };
             match p.show(ui) {
                 player::Action::None => {}
                 player::Action::Close => self.end_player(&ctx, None),
                 player::Action::External(m) => self.end_player(&ctx, Some(m)),
-                player::Action::Step(d) => self.step_player(d),
+                player::Action::Step(d) => {
+                    self.finder.close();
+                    self.step_player(d)
+                }
+                player::Action::FindSubs => {
+                    if let Some(it) = self.player_item.clone() {
+                        self.find_subs(&it);
+                    }
+                }
+                player::Action::PickSub(n) => self.pick_sub(n),
+                player::Action::CloseFind => self.finder.close(),
                 player::Action::SwitchHdr(pos) => {
                     if let Some(it) = self.player_item.clone() {
                         self.end_player(&ctx, None);
@@ -1176,6 +1932,7 @@ impl eframe::App for App {
             return;
         }
         self.run_pending();
+        self.after_watching();
         if self.hdr.is_some() {
             self.hdr_tick(ui, &ctx);
             return;
@@ -1183,8 +1940,10 @@ impl eframe::App for App {
         match self.stage {
             Stage::Starting => self.view_starting(ui),
             Stage::SignedOut => self.view_sign_in(ui, &ctx),
+            Stage::Ready if self.show_downloads => self.view_downloads(ui, &ctx),
             Stage::Ready => self.view_library(ui, &ctx),
         }
+        self.dialogs(&ctx);
     }
 }
 
