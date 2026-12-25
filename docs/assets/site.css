@@ -60,4 +60,14 @@ main { padding: 56px 0 72px; }
 .doc ul { padding-left: 20px; }
 .doc li { margin: 4px 0; }
 footer { border-top: 1px solid var(--line); padding: 24px 0 40px; color: var(--muted); font-size: 14px; }
+html, body { overflow-x: hidden; }
+.brand span { white-space: nowrap; }
+@media (max-width: 520px) {
+  header { padding: 16px 0; }
+  header .wrap { flex-wrap: wrap; gap: 10px 12px; }
+  .brand { gap: 10px; font-size: 15px; letter-spacing: 0.02em; }
+  .brand img { width: 30px; height: 30px; }
+  nav a { margin: 0 14px 0 0; font-size: 13px; }
+  .actions .btn { flex: 1 1 140px; text-align: center; padding: 13px 14px; }
+}
 footer .wrap { display: flex; flex-wrap: wrap; gap: 8px 20px; justify-content: space-between; }

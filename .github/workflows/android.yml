@@ -10,13 +10,15 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-java@v5
         with:
@@ -56,11 +58,23 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: foyer-apk
-          path: foyer.apk
+          path: |
+            foyer.apk
+            foyer.apk.sha256
 
-      # On a version tag, attach the APK to the release that release.yml creates for the Windows app.
+  # On a version tag, attach the APK to the release that release.yml creates for the Windows app.
+  # Separate job so the build (which runs third-party build code) never holds a write token.
+  attach-release:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: foyer-apk
       - name: Attach to the release
-        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
