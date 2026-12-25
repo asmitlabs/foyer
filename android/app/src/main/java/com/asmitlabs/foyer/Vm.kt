@@ -34,6 +34,21 @@ class Vm(app: Application) : AndroidViewModel(app) {
     var libraries by mutableStateOf(loadLibraries())
     var posters by mutableStateOf(prefs.getBoolean("posters", true))
     var builtIn by mutableStateOf(prefs.getBoolean("builtin", true))
+    var pip by mutableStateOf(prefs.getBoolean(PREF_PIP, true))
+    var backgroundPlay by mutableStateOf(prefs.getBoolean(PREF_BACKGROUND, true))
+
+    // Downloads
+    var showDownloads by mutableStateOf(false)
+    var plan by mutableStateOf<DlPlan?>(null)
+    var planTitle by mutableStateOf("")
+    private var planFolder = ""
+    var deleteAsk by mutableStateOf<List<Dl>>(emptyList())
+    var askSignOut by mutableStateOf(false)
+    var wifiOnly by mutableStateOf(prefs.getBoolean(PREF_DL_WIFI_ONLY, true))
+    var afterWatch by mutableStateOf(AfterWatch.of(prefs.getString(PREF_DL_AFTER, null)))
+
+    /** Videos left part-way through, newest first. */
+    var continueWatching by mutableStateOf<List<Resume>>(emptyList())
 
     val metas = mutableStateMapOf<String, Meta>()
     private val asked = HashSet<String>()
@@ -44,6 +59,8 @@ class Vm(app: Application) : AndroidViewModel(app) {
     val hasTmdb: Boolean get() = BuildConfig.TMDB_KEY.isNotEmpty()
 
     init {
+        Downloads.init(app)
+        refreshContinue()
         if (stage == Stage.Ready) load()
     }
 
@@ -64,13 +81,20 @@ class Vm(app: Application) : AndroidViewModel(app) {
             error = ""
             stage = Stage.Ready
             path.clear()
+            refreshContinue()
             load()
         } else {
             error = message
         }
     }
 
-    fun signOut() {
+    /** [deleteDownloads] removes this account's downloads; otherwise they stay, paused, for when it signs in again. */
+    fun signOut(deleteDownloads: Boolean = false) {
+        askSignOut = false
+        val owner = Auth.email
+        if (deleteDownloads) Downloads.deleteAllOf(owner) else Downloads.pauseAllOf(owner)
+        showDownloads = false
+        continueWatching = emptyList()
         Auth.signOut()
         ProxyHost.stop()
         path.clear()
@@ -93,7 +117,8 @@ class Vm(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 if (k == key) {
                     items = emptyList()
-                    loadError = e.message ?: "Could not load this folder"
+                    val msg = e.message ?: "Could not load this folder"
+                    loadError = if (Downloads.mine().any { it.status == DlStatus.Done }) "$msg. Your downloads still play offline: tap Downloads." else msg
                 }
             } finally {
                 if (k == key) loading = false
@@ -165,10 +190,11 @@ class Vm(app: Application) : AndroidViewModel(app) {
         if (builtIn) playBuiltIn(item) else playExternal(item)
     }
 
-    fun playBuiltIn(item: Item) {
+    /** [folder] lets the player offer the next episode. */
+    fun playBuiltIn(item: Item, folder: String = currentFolder()) {
         val ctx = getApplication<Application>()
         try {
-            ctx.startActivity(PlayerActivity.intent(ctx, item).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            ctx.startActivity(PlayerActivity.intent(ctx, item, folder).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             note = "Opening ${item.name}"
         } catch (e: Exception) {
             playExternal(item)
@@ -186,4 +212,109 @@ class Vm(app: Application) : AndroidViewModel(app) {
         builtIn = on
         prefs.edit().putBoolean("builtin", on).apply()
     }
+
+    fun usePip(on: Boolean) {
+        pip = on
+        prefs.edit().putBoolean(PREF_PIP, on).apply()
+    }
+
+    fun useBackgroundPlay(on: Boolean) {
+        backgroundPlay = on
+        prefs.edit().putBoolean(PREF_BACKGROUND, on).apply()
+    }
+
+    // ---- Downloads ----
+
+    /** Shows what downloading [item] takes before anything starts. */
+    fun askDownload(item: Item, folder: String = currentFolder()) {
+        planTitle = item.name
+        planFolder = folder
+        plan = Downloads.plan(listOf(item))
+    }
+
+    /** The videos directly inside [folder] (a season, say), with their total size, before anything starts. */
+    fun askDownloadFolder(folder: Item) {
+        note = "Checking ${folder.name}..."
+        viewModelScope.launch {
+            try {
+                val kids = Drive.children(Auth.token(), folder.id)
+                planTitle = folder.name
+                planFolder = folder.id
+                plan = Downloads.plan(kids)
+                note = ""
+            } catch (e: Exception) {
+                note = e.message ?: "Could not read this folder"
+            }
+        }
+    }
+
+    fun confirmDownload(items: List<Item>) {
+        plan = null
+        if (items.isEmpty()) return
+        Downloads.enqueue(getApplication(), items, planFolder)
+        note = if (items.size == 1) "Downloading ${items[0].name}" else "Downloading ${items.size} videos"
+    }
+
+    fun confirmDelete() {
+        deleteAsk.forEach { Downloads.delete(it.id) }
+        deleteAsk = emptyList()
+    }
+
+    fun useWifiOnly(on: Boolean) {
+        wifiOnly = on
+        prefs.edit().putBoolean(PREF_DL_WIFI_ONLY, on).apply()
+        Downloads.resumeQueue(getApplication())
+    }
+
+    fun useAfterWatch(a: AfterWatch) {
+        afterWatch = a
+        prefs.edit().putString(PREF_DL_AFTER, a.key).apply()
+    }
+
+    // ---- OpenSubtitles account (optional: raises its daily download limit) ----
+
+    var askOsSignIn by mutableStateOf(false)
+    var osBusy by mutableStateOf(false)
+    var osError by mutableStateOf("")
+    var osUser by mutableStateOf(prefs.getString(OpenSubtitles.PREF_USER, null).takeIf { prefs.contains(OpenSubtitles.PREF_TOKEN) }.orEmpty())
+
+    fun osSignIn(username: String, password: String) {
+        osBusy = true
+        osError = ""
+        viewModelScope.launch {
+            try {
+                OpenSubtitles(getApplication()).signIn(username.trim(), password)
+                osUser = username.trim()
+                askOsSignIn = false
+                note = "Signed in to OpenSubtitles as $osUser"
+            } catch (e: Exception) {
+                osError = e.message ?: "OpenSubtitles sign-in failed"
+            } finally {
+                osBusy = false
+            }
+        }
+    }
+
+    fun osSignOut() {
+        OpenSubtitles(getApplication()).signOut()
+        osUser = ""
+        note = "Signed out of OpenSubtitles"
+    }
+
+    fun playDownload(d: Dl) = playBuiltIn(Item(d.id, d.name, "video/*", d.size, ""), d.folder)
+
+    fun refreshContinue() {
+        continueWatching = Watching.list(prefs, Auth.email)
+    }
+
+    fun playResume(r: Resume) = playBuiltIn(Item(r.id, r.name, "video/*", r.size, ""), r.folder)
+
+    /** Takes a video off the row; its resume position stays. */
+    fun forget(r: Resume) {
+        Watching.remove(prefs, r.id)
+        refreshContinue()
+    }
+
+    /** The folder being browsed, or "" at home. */
+    fun currentFolder(): String = path.lastOrNull()?.first.orEmpty()
 }

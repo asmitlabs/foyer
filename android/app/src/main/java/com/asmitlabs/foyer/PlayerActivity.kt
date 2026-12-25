@@ -1,8 +1,15 @@
 package com.asmitlabs.foyer
 
+import android.app.PendingIntent
+import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.graphics.drawable.Icon
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -10,6 +17,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Rational
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
@@ -61,13 +69,20 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
 import dev.jdtech.mpv.MPVLib
 import dev.jdtech.mpv.MPVLib.MpvEvent
 import dev.jdtech.mpv.MPVLib.MpvFormat
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /** Observable state shown by the player controls. Only written on the main thread. */
 class PlayerState {
@@ -79,6 +94,24 @@ class PlayerState {
     var tracks by mutableStateOf<List<Track>>(emptyList())
     var error by mutableStateOf("")
     var title by mutableStateOf("")
+    var subScale by mutableStateOf(1.0)
+    var inPip by mutableStateOf(false)
+    /** Size text when the player is asking whether to delete a finished download, else empty. */
+    var askDelete by mutableStateOf("")
+    var hdr by mutableStateOf(HdrKind.Sdr)
+    /** The next episode's name while the end-of-episode countdown runs, else empty. */
+    var upNext by mutableStateOf("")
+    var upNextIn by mutableStateOf(0)
+    /** Size text when the countdown also offers to delete the finished download. */
+    var upNextDelete by mutableStateOf("")
+    // Subtitle search
+    var subResults by mutableStateOf<List<SubResult>>(emptyList())
+    var subNote by mutableStateOf("")
+    var subBusy by mutableStateOf(false)
+    /** Goes up each time a found subtitle is loaded, so the panel can close. */
+    var subLoaded by mutableStateOf(0)
+    /** Rows for the Info panel, filled when it opens. */
+    var info by mutableStateOf<List<Pair<String, String>>>(emptyList())
 }
 
 /**
@@ -97,8 +130,65 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
     private var lastSaved = 0L
     private var focusRequest: AudioFocusRequest? = null
     private var hadFocusLoss = false
+    private var videoW = 0L
+    private var videoH = 0L
+    private var backgroundService = false
+    private var hiddenVid: String? = null
+    private var receiving = false
+
+    // Downloads: a saved copy plays straight from the phone, and watching it can free the space.
+    private var local: java.io.File? = null
+    private var startPos = 0.0
+    private var lastPos = -1.0
+    private var played = 0.0
+    private var reachedEnd = false
+    private var asked = false
+    private var deleteOnClose = false
+
+    // Next episode: the folder's videos, loaded once in the background.
+    private var folder = ""
+    private var siblings: List<Item>? = null
+    private var langApplied = false
+    private var fileLoaded = false
+    private var sidecarsLoaded = false
+    private val addedSubs = HashSet<String>()
+    private var subQuery: SubQuery? = null
+    private var next: Item? = null
+    private val countdown = object : Runnable {
+        override fun run() {
+            if (destroyed || state.upNext.isEmpty()) return
+            if (state.upNextIn <= 1) {
+                next?.let { playNext(it) }
+            } else {
+                state.upNextIn -= 1
+                main.postDelayed(this, 1000)
+            }
+        }
+    }
 
     private val prefs by lazy { getSharedPreferences("foyer", Context.MODE_PRIVATE) }
+    private val pipSupported by lazy { packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE) }
+
+    /** The PiP play/pause button, and headphones being unplugged. */
+    private val receiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            when (i.action) {
+                ACTION_PIP_TOGGLE -> togglePause()
+                AudioManager.ACTION_AUDIO_BECOMING_NOISY -> live()?.setPropertyBoolean("pause", true)
+            }
+        }
+    }
+
+    /** What the media notification and lock screen buttons do. */
+    private val controls = object : PlaybackBridge.Controls {
+        override fun play() {
+            live()?.setPropertyBoolean("pause", false)
+            requestAudioFocus()
+        }
+        override fun pause() { live()?.setPropertyBoolean("pause", true) }
+        override fun seekTo(seconds: Double) = this@PlayerActivity.seekTo(seconds)
+        override fun close() = finish()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -111,6 +201,11 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         val it = Item(id, name, "video/*", intent.getLongExtra(EXTRA_SIZE, -1L), "")
         item = it
         state.title = name
+        folder = intent.getStringExtra(EXTRA_FOLDER).orEmpty()
+        state.subScale = cleanSubScale(prefs.getFloat(PREF_SUB_SCALE, 1f))
+        Auth.init(this)
+        Downloads.init(this)
+        local = Downloads.localFile(id)
 
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -125,7 +220,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         hideBars()
 
         try {
-            url = ProxyHost.urlFor(this, it)
+            url = local?.absolutePath ?: ProxyHost.urlFor(this, it, keepAlive = false)
             val m = MPVLib.create(this) ?: throw IllegalStateException("libmpv did not start")
             mpv = m
             configure(m)
@@ -139,10 +234,30 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
             m.observeProperty("track-list/count", MpvFormat.MPV_FORMAT_INT64)
             m.observeProperty("aid", MpvFormat.MPV_FORMAT_STRING)
             m.observeProperty("sid", MpvFormat.MPV_FORMAT_STRING)
+            m.observeProperty("video-params/dw", MpvFormat.MPV_FORMAT_INT64)
+            m.observeProperty("video-params/dh", MpvFormat.MPV_FORMAT_INT64)
+            m.observeProperty("eof-reached", MpvFormat.MPV_FORMAT_FLAG)
         } catch (e: Throwable) {
             fallBack(it, e.message)
             return
         }
+
+        // Only one built-in player at a time: picking a new video while one sits in PiP closes the old one.
+        PlaybackBridge.controls?.close()
+        PlaybackBridge.state = state
+        PlaybackBridge.controls = controls
+
+        val filter = IntentFilter(ACTION_PIP_TOGGLE).apply { addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY) }
+        ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        receiving = true
+
+        addOnPictureInPictureModeChangedListener { info ->
+            state.inPip = info.isInPictureInPictureMode
+            // Leaving PiP while stopped means the user swiped the PiP window away: close the player.
+            if (!info.isInPictureInPictureMode && lifecycle.currentState == Lifecycle.State.CREATED) finish()
+        }
+        updatePip()
+        loadSiblings()
 
         setContent {
             FoyerTheme {
@@ -155,6 +270,14 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                     onPickAudio = { setAudio(it) },
                     onPickSub = { setSub(it) },
                     onSpeed = { setSpeed(it) },
+                    onSubScale = { setSubScale(it) },
+                    canPip = pipEnabled(),
+                    onPip = { enterPip() },
+                    onAnswerDelete = { delete -> answerDelete(delete) },
+                    onInfo = { state.info = mediaInfo() },
+                    onUpNext = { choice -> answerUpNext(choice) },
+                    onFindSubs = { findSubs() },
+                    onPickFound = { r -> pickFoundSub(r) },
                     onExternal = { openExternalAndFinish() },
                     onClose = { finish() },
                     activity = this,
@@ -179,6 +302,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         m.setOptionString("osd-level", "0")
         m.setOptionString("input-default-bindings", "no")
         m.setOptionString("sub-auto", "no")
+        m.setOptionString("sub-scale", state.subScale.toString())
         m.setOptionString("cache", "yes")
         m.setOptionString("demuxer-max-bytes", "64MiB")
         m.setOptionString("demuxer-max-back-bytes", "32MiB")
@@ -219,8 +343,15 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
 
     private fun startPlayback(m: MPVLib) {
         requestAudioFocus()
+        langApplied = false
+        fileLoaded = false
+        sidecarsLoaded = false
+        addedSubs.clear()
+        if (!backgroundService && prefs.getBoolean(PREF_BACKGROUND, true)) backgroundService = PlaybackService.start(this)
         val saved = prefs.getLong(resumeKey(item!!.id), 0L).toDouble()
         val start = resumeStart(saved, 0.0)
+        startPos = start ?: 0.0
+        lastPos = startPos
         val cmd = if (start != null) {
             arrayOf("loadfile", url, "replace", "-1", "start=${start.toLong()}")
         } else {
@@ -251,24 +382,334 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
 
     private fun setAudio(id: Int) {
         live()?.setPropertyString("aid", id.toString())
+        rememberLanguage("audio", state.tracks.firstOrNull { it.kind == TrackKind.Audio && it.id == id }?.lang)
     }
 
     /** id 0 turns subtitles off. */
     private fun setSub(id: Int) {
         live()?.setPropertyString("sid", if (id == 0) "no" else id.toString())
+        rememberLanguage("sub", if (id == 0) "off" else state.tracks.firstOrNull { it.kind == TrackKind.Sub && it.id == id }?.lang)
+    }
+
+    // ---- Audio and subtitle languages, remembered per folder (a show's season) ----
+
+    private fun rememberLanguage(kind: String, lang: String?) {
+        if (folder.isEmpty() || lang.isNullOrBlank()) return
+        val j = runCatching { JSONObject(prefs.getString(langKey(folder), null) ?: "{}") }.getOrDefault(JSONObject())
+        j.put(kind, lang)
+        prefs.edit().putString(langKey(folder), j.toString()).apply()
+    }
+
+    /** On each new file: pick the audio and subtitle languages chosen earlier in this folder, when the file has them. */
+    private fun applyLanguages() {
+        // Wait until mpv has listed the file's tracks.
+        if (langApplied || folder.isEmpty() || state.tracks.isEmpty()) return
+        langApplied = true
+        val m = live() ?: return
+        val j = prefs.getString(langKey(folder), null)?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return
+        val tracks = state.tracks
+        pickTrack(tracks, TrackKind.Audio, j.optString("audio"))?.let { id ->
+            if (tracks.none { it.kind == TrackKind.Audio && it.id == id && it.selected }) m.setPropertyString("aid", id.toString())
+        }
+        when (val sub = j.optString("sub")) {
+            "" -> {}
+            "off" -> m.setPropertyString("sid", "no")
+            else -> pickTrack(tracks, TrackKind.Sub, sub)?.let { id -> m.setPropertyString("sid", id.toString()) }
+        }
     }
 
     private fun setSpeed(s: Double) {
         live()?.setPropertyDouble("speed", s)
     }
 
+    private fun setSubScale(s: Double) {
+        state.subScale = s
+        live()?.setPropertyDouble("sub-scale", s)
+        prefs.edit().putFloat(PREF_SUB_SCALE, s.toFloat()).apply()
+    }
+
+    // ---- Downloads: after watching ----
+
+    private fun watchedThisSession() = watchedEnough(played, startPos, state.pos, state.duration, reachedEnd)
+
+    /** At the end of a downloaded video: remember it was watched, and ask about deleting it if the user wants that. */
+    private fun finishedDownload() {
+        val f = local ?: return
+        val id = item?.id ?: return
+        if (!watchedThisSession()) return
+        Downloads.markWatched(id)
+        if (!asked && AfterWatch.of(prefs.getString(PREF_DL_AFTER, null)) == AfterWatch.Ask) {
+            asked = true
+            state.askDelete = humanBytes(f.length())
+        }
+    }
+
+    private fun answerDelete(delete: Boolean) {
+        state.askDelete = ""
+        if (delete) {
+            deleteOnClose = true
+            finish()
+        }
+    }
+
+    // ---- Next episode ----
+
+    /** The folder's videos: from Drive when online, otherwise the downloads saved from that folder. */
+    private fun loadSiblings() {
+        if (folder.isEmpty() || folder == "home") return
+        lifecycleScope.launch {
+            siblings = try {
+                Drive.children(Auth.token(), folder)
+            } catch (e: Exception) {
+                Downloads.mine().filter { it.folder == folder && it.status == DlStatus.Done && Downloads.localFile(it.id) != null }
+                    .map { Item(it.id, it.name, "video/*", it.size, "") }
+            }
+            loadSidecars()
+        }
+    }
+
+    // ---- Subtitle files next to the video ----
+
+    /** Adds the .srt/.ass/.ssa/.vtt files that sit beside this video in Drive (saved on the phone, so offline too). */
+    private fun loadSidecars() {
+        val cur = item ?: return
+        if (sidecarsLoaded || !fileLoaded) return
+        // Online, wait for the folder listing; offline (or no folder) the saved copies are all there is.
+        if (folder.isNotEmpty() && folder != "home" && siblings == null) return
+        sidecarsLoaded = true
+        lifecycleScope.launch {
+            siblings?.let { runCatching { SubCache.fetchSidecars(this@PlayerActivity, cur, it) } }
+            if (item?.id == cur.id) addSubFiles(cur, SubCache.files(this@PlayerActivity, cur.id))
+        }
+    }
+
+    // ---- Subtitle search: OpenSubtitles first, SubDL as the fallback ----
+
+    private suspend fun subtitleQuery(cur: Item): SubQuery {
+        val g = MetaTools.guess(cur.name, true)
+        val ep = episodeNumber(cur.name)
+        val l = local
+        val hash = if (l != null) withContext(Dispatchers.IO) { SubSearch.hashLocal(l) } else if (cur.size > 0) SubSearch.hashDrive(cur.id, cur.size) else null
+        val remembered = prefs.getString(langKey(folder), null)?.let { runCatching { JSONObject(it).optString("sub") }.getOrNull() }
+            ?.takeIf { it != "off" }.orEmpty()
+        val phone = android.os.LocaleList.getDefault().let { list -> (0 until list.size()).map { list[it].language } }
+        return SubQuery(g.title.ifEmpty { cur.name.substringBeforeLast('.') }, g.year, ep?.first, ep?.second, hash, searchLanguages(remembered, phone))
+    }
+
+    private fun findSubs(skip: Set<String> = emptySet(), note: String = "") {
+        val cur = item ?: return
+        state.subBusy = true
+        state.subResults = emptyList()
+        state.subNote = note
+        lifecycleScope.launch {
+            val q = subQuery?.takeIf { item?.id == cur.id && skip.isNotEmpty() } ?: subtitleQuery(cur)
+            subQuery = q
+            val (results, why) = SubSearch.search(this@PlayerActivity, q, skip)
+            if (item?.id != cur.id) return@launch
+            state.subResults = results
+            state.subNote = listOf(note, why).filter { it.isNotEmpty() }.joinToString(" ")
+            state.subBusy = false
+        }
+    }
+
+    private fun pickFoundSub(r: SubResult) {
+        val cur = item ?: return
+        val q = subQuery ?: return
+        state.subBusy = true
+        lifecycleScope.launch {
+            try {
+                val provider = SubSearch.provider(this@PlayerActivity, r.provider) ?: throw java.io.IOException("${r.provider} isn't available")
+                val (name, bytes) = provider.download(r, q)
+                val ext = name.substringAfterLast('.', "").lowercase().takeIf { it in SUB_EXT } ?: "srt"
+                val lang = twoLetter(r.lang)
+                // Saved beside the video's other subtitles, named so the language reads back from the name offline.
+                val saveAs = "${cur.name.substringBeforeLast('.')}.${lang.ifEmpty { "und" }}.${r.provider.lowercase()}${r.id.filter { it.isLetterOrDigit() }.take(24)}.$ext"
+                val f = withContext(Dispatchers.IO) { SubCache.save(this@PlayerActivity, cur.id, saveAs, bytes) }
+                if (item?.id != cur.id) return@launch
+                val m = live() ?: return@launch
+                addedSubs.add(f.absolutePath)
+                val title = "${languageName(lang).ifEmpty { "Subtitles" }} (${r.provider})"
+                m.command(if (lang.isNotEmpty()) arrayOf("sub-add", f.absolutePath, "select", title, lang) else arrayOf("sub-add", f.absolutePath, "select", title))
+                refreshTracks()
+                if (lang.isNotEmpty()) rememberLanguage("sub", lang)
+                state.subBusy = false
+                state.subLoaded += 1
+            } catch (e: SubLimitReached) {
+                if (r.provider != "SubDL" && SubDl.available) {
+                    findSubs(skip = setOf(r.provider), note = "${e.message}. Showing SubDL instead.")
+                } else {
+                    state.subNote = e.message.orEmpty()
+                    state.subBusy = false
+                }
+            } catch (e: Exception) {
+                state.subNote = e.message ?: "Couldn't download that subtitle"
+                state.subBusy = false
+            }
+        }
+    }
+
+    /** Hands saved subtitle files to mpv, then picks one if the user hasn't already chosen. */
+    private fun addSubFiles(cur: Item, files: List<java.io.File>) {
+        val m = live() ?: return
+        val subs = sidecarsFor(cur.name, files.map { Item(it.absolutePath, it.name, "text/plain", it.length(), "") })
+        var added = false
+        for (s in subs) {
+            if (!addedSubs.add(s.item.id)) continue
+            val args = if (s.lang.isNotEmpty()) arrayOf("sub-add", s.item.id, "auto", sidecarTitle(s), s.lang) else arrayOf("sub-add", s.item.id, "auto", sidecarTitle(s))
+            runCatching { m.command(args) }
+            added = true
+        }
+        if (!added) return
+        val count = m.getPropertyInt("track-list/count") ?: return
+        state.tracks = parseTracks(count) { m.getPropertyString(it) }
+        langApplied = false
+        applyLanguages()
+        // Nothing chosen yet and no "off" remembered for this show: use the phone's language, or the only file there is.
+        val remembered = prefs.getString(langKey(folder), null)?.let { runCatching { JSONObject(it).optString("sub") }.getOrNull() }.orEmpty()
+        if (remembered.isEmpty() && state.tracks.none { it.kind == TrackKind.Sub && it.selected }) {
+            val external = state.tracks.filter { it.kind == TrackKind.Sub && it.external }
+            val pick = pickTrack(external, TrackKind.Sub, java.util.Locale.getDefault().language) ?: external.singleOrNull()?.id
+            pick?.let { m.setPropertyString("sid", it.toString()) }
+        }
+    }
+
+    /** Only series get the countdown: a folder of films shouldn't roll into the next film. */
+    private fun isEpisode(name: String) = episodeNumber(name) != null || MetaTools.guess(name, true).episode
+
+    private fun offerNext() {
+        val cur = item ?: return
+        if (state.upNext.isNotEmpty() || !isEpisode(cur.name)) return
+        val n = nextEpisode(cur.id, siblings ?: return) ?: return
+        next = n
+        state.upNext = n.name
+        state.upNextIn = UP_NEXT_SECONDS
+        // "Ask me" about deleting the download becomes a button on the countdown instead of a second prompt.
+        state.upNextDelete = state.askDelete
+        state.askDelete = ""
+        main.removeCallbacks(countdown)
+        main.postDelayed(countdown, 1000)
+    }
+
+    /** 0 cancels the countdown, 1 plays the next episode now, 2 deletes this download and plays the next. */
+    private fun answerUpNext(choice: Int) {
+        main.removeCallbacks(countdown)
+        val n = next
+        when (choice) {
+            1 -> n?.let { playNext(it) }
+            2 -> {
+                deleteOnClose = true
+                n?.let { playNext(it) }
+            }
+            else -> {
+                state.upNext = ""
+                state.askDelete = state.upNextDelete
+                state.upNextDelete = ""
+            }
+        }
+    }
+
+    /** Switches to [n] in this same player, so PiP, background play and the notification carry on. */
+    private fun playNext(n: Item) {
+        main.removeCallbacks(countdown)
+        val m = live() ?: return
+        saveResume()
+        runCatching { afterWatchCleanup() }
+        val l = Downloads.localFile(n.id)
+        val u = l?.absolutePath ?: runCatching { ProxyHost.urlFor(this, n, keepAlive = false) }.getOrNull()
+        state.upNext = ""
+        state.upNextDelete = ""
+        state.askDelete = ""
+        if (u == null) {
+            state.error = "Couldn't open the next episode. Check your connection."
+            return
+        }
+        item = n
+        local = l
+        url = u
+        next = null
+        played = 0.0
+        reachedEnd = false
+        asked = false
+        deleteOnClose = false
+        state.title = n.name
+        state.tracks = emptyList()
+        state.hdr = HdrKind.Sdr
+        state.pos = 0.0
+        state.duration = 0.0
+        state.buffering = true
+        state.error = ""
+        startPlayback(m)
+        PlaybackBridge.changed()
+    }
+
+    /** Runs after mpv has let go of the file. */
+    private fun afterWatchCleanup() {
+        val f = local ?: return
+        val it = item ?: return
+        val watched = watchedThisSession()
+        if (watched) Downloads.markWatched(it.id)
+        val auto = watched && AfterWatch.of(prefs.getString(PREF_DL_AFTER, null)) == AfterWatch.Delete
+        if (deleteOnClose || auto) {
+            val size = humanBytes(f.length())
+            Downloads.delete(it.id)
+            Toast.makeText(applicationContext, "Deleted the download of ${it.name}, freeing $size", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    // ---- Picture-in-picture ----
+
+    private fun pipEnabled() = pipSupported && prefs.getBoolean(PREF_PIP, true)
+
+    private fun pipParams(): PictureInPictureParams {
+        val b = PictureInPictureParams.Builder()
+        pipAspect(videoW, videoH)?.let { (w, h) -> b.setAspectRatio(Rational(w, h)) }
+        val playing = !state.paused
+        val icon = Icon.createWithResource(this, if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play)
+        val label = if (playing) "Pause" else "Play"
+        val pi = PendingIntent.getBroadcast(
+            this, 0, Intent(ACTION_PIP_TOGGLE).setPackage(packageName),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        b.setActions(listOf(RemoteAction(icon, label, label, pi)))
+        if (Build.VERSION.SDK_INT >= 31) {
+            // Android 12+ moves a playing video into PiP by itself when the user goes home.
+            b.setAutoEnterEnabled(pipEnabled() && playing && state.error.isEmpty())
+            b.setSeamlessResizeEnabled(false)
+        }
+        return b.build()
+    }
+
+    private fun updatePip() {
+        if (!pipSupported || destroyed) return
+        runCatching { setPictureInPictureParams(pipParams()) }
+    }
+
+    private fun enterPip() {
+        if (!pipEnabled() || state.error.isNotEmpty()) return
+        runCatching { enterPictureInPictureMode(pipParams()) }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        // Before Android 12 there is no auto-enter, so go into PiP when the user leaves with a video playing.
+        if (Build.VERSION.SDK_INT < 31 && !state.paused) enterPip()
+    }
+
     // ---- Events from mpv. These arrive on mpv's own thread, so hop to main. ----
 
     override fun event(eventId: Int) {
-        if (eventId == MpvEvent.MPV_EVENT_FILE_LOADED) main.post { refreshTracks(); applyHdr() }
+        if (eventId == MpvEvent.MPV_EVENT_FILE_LOADED) main.post {
+            refreshTracks()
+            applyHdr()
+            applyLanguages()
+            fileLoaded = true
+            loadSidecars()
+        }
     }
 
     private var hdrDisplay = DisplayHdr.NONE
+    private var hdrMode = HdrMode.Sdr
+    private var doviProfile: String? = null
 
     @Suppress("DEPRECATION")
     private fun detectDisplayHdr(): DisplayHdr {
@@ -290,9 +731,37 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
     /** Pick passthrough or SDR tone-mapping from the loaded video's colour parameters. */
     private fun applyHdr() {
         val m = live() ?: return
-        val video = classifyVideo(m.getPropertyString("video-params/primaries"), m.getPropertyString("video-params/gamma"))
+        val gamma = m.getPropertyString("video-params/gamma")
+        val video = classifyVideo(m.getPropertyString("video-params/primaries"), gamma)
         val decision = decideHdr(hdrDisplay, video)
         for ((k, v) in decision.options) runCatching { m.setPropertyString(k, v) }
+        hdrMode = decision.mode
+        doviProfile = runCatching { m.getPropertyString("current-tracks/video/dolby-vision-profile") }.getOrNull()
+        state.hdr = hdrKind(gamma, doviProfile)
+    }
+
+    /** What the Info panel shows: the video, the HDR decision and the tracks in use. */
+    private fun mediaInfo(): List<Pair<String, String>> {
+        val m = live() ?: return emptyList()
+        fun p(name: String): String? = runCatching { m.getPropertyString(name) }.getOrNull()?.takeIf { it.isNotBlank() }
+        val rows = ArrayList<Pair<String, String>>()
+        fun add(label: String, value: String?) {
+            if (!value.isNullOrBlank()) rows += label to value
+        }
+        add("Source", if (local != null) "Downloaded copy on this phone" else "Streaming from Google Drive")
+        add("Resolution", resolutionLabel(p("video-params/w")?.toIntOrNull(), p("video-params/h")?.toIntOrNull()))
+        add("Video codec", p("current-tracks/video/codec-desc") ?: p("video-codec") ?: p("current-tracks/video/codec"))
+        add("Frame rate", fpsLabel(p("container-fps")?.toDoubleOrNull() ?: p("estimated-vf-fps")?.toDoubleOrNull()))
+        add("Bit depth", (bitDepth(p("video-params/hw-pixelformat")) ?: bitDepth(p("video-params/pixelformat")))?.let { "$it-bit" })
+        add("Dynamic range", hdrLabel(state.hdr, doviProfile))
+        add("Colour", listOfNotNull(p("video-params/primaries"), p("video-params/gamma")).joinToString(" / "))
+        add("Decoder", p("hwdec-current")?.takeIf { it != "no" }?.let { "Hardware ($it)" } ?: "Software")
+        add("Screen", screenLabel(hdrDisplay))
+        add("Output", outputLabel(hdrMode))
+        add("Audio", state.tracks.firstOrNull { it.kind == TrackKind.Audio && it.selected }?.let { trackLabel(it) } ?: p("audio-codec-name"))
+        add("Subtitles", state.tracks.firstOrNull { it.kind == TrackKind.Sub && it.selected }?.let { trackLabel(it) } ?: "Off")
+        add("File size", humanBytes(local?.length() ?: item?.size ?: -1L))
+        return rows
     }
 
     override fun eventEndFile(reason: Int, error: Int) {
@@ -309,6 +778,10 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         main.post {
             when (property) {
                 "time-pos" -> {
+                    // Count only time that actually played; seeks jump further than this.
+                    val step = value - lastPos
+                    if (lastPos >= 0 && !state.paused && step > 0 && step < 3) played += step
+                    lastPos = value
                     state.pos = value
                     state.buffering = false
                     saveResumeThrottled()
@@ -316,20 +789,34 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                 "duration" -> state.duration = value
                 "speed" -> state.speed = value
             }
+            if (property != "time-pos") PlaybackBridge.changed()
         }
     }
 
     override fun eventProperty(property: String, value: Boolean) {
         main.post {
             when (property) {
-                "pause" -> state.paused = value
+                "pause" -> {
+                    state.paused = value
+                    updatePip()
+                    PlaybackBridge.changed()
+                }
                 "paused-for-cache" -> state.buffering = value
+                "eof-reached" -> if (value) {
+                    reachedEnd = true
+                    finishedDownload()
+                    offerNext()
+                }
             }
         }
     }
 
     override fun eventProperty(property: String, value: Long) {
-        if (property == "track-list/count") main.post { refreshTracks() }
+        when (property) {
+            "track-list/count" -> main.post { refreshTracks() }
+            "video-params/dw" -> main.post { if (value > 0 && value != videoW) { videoW = value; updatePip() } }
+            "video-params/dh" -> main.post { if (value > 0 && value != videoH) { videoH = value; updatePip() } }
+        }
     }
 
     override fun eventProperty(property: String, value: String) {
@@ -340,6 +827,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         val m = live() ?: return
         val count = m.getPropertyInt("track-list/count") ?: return
         state.tracks = parseTracks(count) { m.getPropertyString(it) }
+        applyLanguages()
     }
 
     // ---- Resume position ----
@@ -349,19 +837,29 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         if (now - lastSaved < 5000) return
         lastSaved = now
         saveResume()
+        PlaybackBridge.changed()
     }
 
     private fun saveResume() {
         val it = item ?: return
         if (!started || state.duration <= 0.0) return
         val e = prefs.edit()
-        if (state.pos < 10.0 || shouldClearResume(state.pos, state.duration)) e.remove(resumeKey(it.id))
-        else e.putLong(resumeKey(it.id), state.pos.toLong())
+        if (state.pos < 10.0 || shouldClearResume(state.pos, state.duration)) {
+            e.remove(resumeKey(it.id))
+            Watching.remove(prefs, it.id)
+        } else {
+            e.putLong(resumeKey(it.id), state.pos.toLong())
+            val size = local?.length() ?: it.size
+            Watching.save(prefs, Resume(it.id, it.name, size, folder, Auth.email, state.pos.toLong(), state.duration.toLong(), System.currentTimeMillis()))
+        }
         e.apply()
     }
 
     private fun clearResume() {
-        item?.let { prefs.edit().remove(resumeKey(it.id)).apply() }
+        item?.let {
+            prefs.edit().remove(resumeKey(it.id)).apply()
+            Watching.remove(prefs, it.id)
+        }
     }
 
     // ---- Audio focus: be polite to other apps and calls ----
@@ -390,7 +888,9 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
 
     private fun fallBack(it: Item, why: String?) {
         Toast.makeText(this, "Foyer's built-in player could not start${if (why.isNullOrBlank()) "" else " ($why)"}. Opening another player app.", Toast.LENGTH_LONG).show()
-        val u = if (url.isNotEmpty()) url else runCatching { ProxyHost.urlFor(this, it) }.getOrDefault("")
+        // A saved copy that won't play falls back to streaming it, which needs the internet.
+        val u = if (url.isNotEmpty() && local == null) url.also { runCatching { ProxyHost.keepAlive(this) } }
+        else runCatching { ProxyHost.urlFor(this, it) }.getOrDefault("")
         if (u.isEmpty() || !Handoff.open(this, u, it.name)) {
             Toast.makeText(this, "No video player app found. Install VLC, mpv or MX Player.", Toast.LENGTH_LONG).show()
         }
@@ -400,7 +900,9 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
 
     private fun openExternalAndFinish() {
         val it = item ?: return
-        if (Handoff.open(this, url, it.name)) {
+        // Other apps can't read Foyer's saved copy, so they always stream.
+        val u = if (local != null) runCatching { ProxyHost.urlFor(this, it) }.getOrDefault("") else url.also { runCatching { ProxyHost.keepAlive(this) } }
+        if (u.isNotEmpty() && Handoff.open(this, u, it.name)) {
             live()?.setPropertyBoolean("pause", true)
             finish()
         } else {
@@ -421,10 +923,35 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         if (hasFocus) hideBars()
     }
 
+    override fun onStart() {
+        super.onStart()
+        showVideo()
+    }
+
     override fun onStop() {
         super.onStop()
         saveResume()
-        live()?.setPropertyBoolean("pause", true)
+        if (backgroundService && !isFinishing) {
+            // Background play: keep the audio going, but stop decoding pictures nobody can see.
+            hideVideo()
+        } else {
+            live()?.setPropertyBoolean("pause", true)
+        }
+    }
+
+    private fun hideVideo() {
+        val m = live() ?: return
+        if (hiddenVid != null) return
+        val v = m.getPropertyString("vid") ?: return
+        if (v == "no") return
+        hiddenVid = v
+        m.setPropertyString("vid", "no")
+    }
+
+    private fun showVideo() {
+        val v = hiddenVid ?: return
+        hiddenVid = null
+        live()?.setPropertyString("vid", v)
     }
 
     override fun onDestroy() {
@@ -436,6 +963,16 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         if (destroyed) return
         destroyed = true
         main.removeCallbacksAndMessages(null)
+        if (receiving) {
+            runCatching { unregisterReceiver(receiver) }
+            receiving = false
+        }
+        if (PlaybackBridge.controls === controls) {
+            PlaybackBridge.controls = null
+            PlaybackBridge.state = null
+            if (backgroundService) PlaybackService.stop(this)
+        }
+        backgroundService = false
         val m = mpv ?: return
         mpv = null
         runCatching { saveResumeFinal() }
@@ -443,6 +980,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         runCatching { m.command(arrayOf("stop")) }
         if (surfaceAttached) runCatching { m.detachSurface() }
         runCatching { m.destroy() }
+        runCatching { afterWatchCleanup() }
         focusRequest?.let { r -> getSystemService(AudioManager::class.java)?.abandonAudioFocusRequest(r) }
         focusRequest = null
     }
@@ -453,12 +991,16 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         const val EXTRA_ID = "id"
         const val EXTRA_NAME = "name"
         const val EXTRA_SIZE = "size"
+        const val EXTRA_FOLDER = "folder"
+        private const val UP_NEXT_SECONDS = 10
+        private const val ACTION_PIP_TOGGLE = "com.asmitlabs.foyer.PIP_TOGGLE"
 
-        fun intent(ctx: Context, item: Item): Intent =
+        fun intent(ctx: Context, item: Item, folder: String = ""): Intent =
             Intent(ctx, PlayerActivity::class.java)
                 .putExtra(EXTRA_ID, item.id)
                 .putExtra(EXTRA_NAME, item.name)
                 .putExtra(EXTRA_SIZE, item.size)
+                .putExtra(EXTRA_FOLDER, folder)
     }
 }
 
@@ -466,7 +1008,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
 // Controls
 // ---------------------------------------------------------------------------------------------
 
-private enum class Panel { None, Audio, Subs, Speed }
+private enum class Panel { None, Audio, Subs, SubSize, SubFind, Speed, Info }
 
 @Composable
 private fun PlayerScreen(
@@ -478,6 +1020,14 @@ private fun PlayerScreen(
     onPickAudio: (Int) -> Unit,
     onPickSub: (Int) -> Unit,
     onSpeed: (Double) -> Unit,
+    onSubScale: (Double) -> Unit,
+    canPip: Boolean,
+    onPip: () -> Unit,
+    onAnswerDelete: (Boolean) -> Unit,
+    onInfo: () -> Unit,
+    onUpNext: (Int) -> Unit,
+    onFindSubs: () -> Unit,
+    onPickFound: (SubResult) -> Unit,
     onExternal: () -> Unit,
     onClose: () -> Unit,
     activity: ComponentActivity,
@@ -487,9 +1037,18 @@ private fun PlayerScreen(
     var panel by remember { mutableStateOf(Panel.None) }
     var flash by remember { mutableStateOf("") }
     var locked by remember { mutableStateOf(false) }
+    var lockHint by remember { mutableStateOf(false) }
     var landscape by remember { mutableStateOf(true) }
 
     fun poke() { bump++ }
+
+    fun unlock() {
+        locked = false
+        lockHint = false
+        activity.requestedOrientation = if (landscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        show = true
+        poke()
+    }
 
     // Auto-hide controls a few seconds after the last touch, but never while paused or a panel is open.
     LaunchedEffect(show, bump, state.paused, panel) {
@@ -504,8 +1063,27 @@ private fun PlayerScreen(
             flash = ""
         }
     }
+    // While locked, a touch only shows the Unlock button for a moment.
+    LaunchedEffect(lockHint) {
+        if (lockHint) {
+            delay(2500)
+            lockHint = false
+        }
+    }
+
+    // The PiP window is too small for controls: show only the picture.
+    LaunchedEffect(state.inPip) {
+        if (state.inPip) {
+            panel = Panel.None
+            show = false
+        }
+    }
+
+    LaunchedEffect(state.subLoaded) { if (panel == Panel.SubFind) panel = Panel.None }
 
     BackHandler(enabled = panel != Panel.None) { panel = Panel.None }
+    // Locked means locked: Back shows the Unlock button instead of leaving the player.
+    BackHandler(enabled = locked) { lockHint = true }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(
@@ -515,9 +1093,13 @@ private fun PlayerScreen(
         )
 
         // Gesture layer: tap toggles controls, double tap seeks, vertical drag changes brightness (left) or volume (right).
-        Box(
+        if (!state.inPip) Box(
             Modifier.fillMaxSize()
-                .pointerInput(Unit) {
+                .pointerInput(locked) {
+                    if (locked) {
+                        detectTapGestures(onTap = { lockHint = true }, onDoubleTap = { lockHint = true }, onLongPress = { lockHint = true })
+                        return@pointerInput
+                    }
                     detectTapGestures(
                         onTap = { if (panel != Panel.None) panel = Panel.None else show = !show },
                         onDoubleTap = { o ->
@@ -527,7 +1109,9 @@ private fun PlayerScreen(
                         },
                     )
                 }
-                .pointerInput(Unit) {
+                .pointerInput(locked) {
+                    // No brightness or volume swipes while locked.
+                    if (locked) return@pointerInput
                     var left = true
                     var acc = 0f
                     detectVerticalDragGestures(
@@ -543,7 +1127,7 @@ private fun PlayerScreen(
                 },
         )
 
-        if (flash.isNotEmpty()) {
+        if (flash.isNotEmpty() && !state.inPip) {
             Text(
                 flash, color = Paper, fontSize = 20.sp, fontWeight = FontWeight.Bold,
                 modifier = Modifier.align(Alignment.Center).clip(RoundedCornerShape(12.dp)).background(Color(0xAA000000)).padding(horizontal = 18.dp, vertical = 10.dp),
@@ -554,7 +1138,7 @@ private fun PlayerScreen(
             CircularProgressIndicator(Modifier.align(Alignment.Center), color = Amber)
         }
 
-        if (state.error.isNotEmpty()) {
+        if (state.error.isNotEmpty() && !state.inPip) {
             Column(
                 Modifier.align(Alignment.Center).widthIn(max = 420.dp).clip(RoundedCornerShape(14.dp)).background(PanelC).padding(20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -566,7 +1150,17 @@ private fun PlayerScreen(
             }
         }
 
-        if (show && state.error.isEmpty()) {
+        if (locked && lockHint && !state.inPip) {
+            Row(
+                Modifier.align(Alignment.TopCenter).padding(top = 16.dp).clip(RoundedCornerShape(24.dp)).background(Color(0xCC000000)).padding(horizontal = 14.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Screen locked", color = Muted, fontSize = 13.sp)
+                TextButton(onClick = { unlock() }) { Text("Unlock", color = Amber, fontWeight = FontWeight.Bold) }
+            }
+        }
+
+        if (show && !locked && state.error.isEmpty() && !state.inPip) {
             // Top bar
             Row(
                 Modifier.align(Alignment.TopCenter).fillMaxWidth().background(Color(0x99000000)).padding(horizontal = 8.dp, vertical = 6.dp),
@@ -581,11 +1175,21 @@ private fun PlayerScreen(
                     poke()
                 }) { Text("Rotate", color = Muted) }
                 TextButton(onClick = {
-                    locked = !locked
-                    activity.requestedOrientation = if (locked) ActivityInfo.SCREEN_ORIENTATION_LOCKED
-                    else if (landscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-                    poke()
-                }) { Text(if (locked) "Unlock" else "Lock", color = if (locked) Amber else Muted) }
+                    // Lock the screen: hide the controls, ignore every gesture and keep the current rotation.
+                    locked = true
+                    lockHint = true
+                    show = false
+                    panel = Panel.None
+                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
+                }) { Text("Lock", color = Muted) }
+                if (canPip) TextButton(onClick = onPip) { Text("PiP", color = Muted) }
+                if (state.hdr != HdrKind.Sdr) {
+                    Text(
+                        state.hdr.label, color = Ink, fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                        modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(Amber).padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+                TextButton(onClick = { onInfo(); panel = Panel.Info; poke() }) { Text("Info", color = Muted) }
                 TextButton(onClick = { panel = Panel.Audio; poke() }) { Text("Audio", color = Muted) }
                 TextButton(onClick = { panel = Panel.Subs; poke() }) { Text("Subtitles", color = Muted) }
                 TextButton(onClick = { panel = Panel.Speed; poke() }) { Text(speedLabel(state.speed), color = if (state.speed == 1.0) Muted else Amber) }
@@ -617,7 +1221,39 @@ private fun PlayerScreen(
             }
         }
 
-        when (panel) {
+        if (state.upNext.isNotEmpty() && !locked && !state.inPip && state.error.isEmpty()) {
+            Column(
+                Modifier.align(Alignment.BottomEnd).padding(24.dp).widthIn(max = 360.dp).clip(RoundedCornerShape(14.dp)).background(PanelC).padding(16.dp),
+            ) {
+                Text("Next episode in ${state.upNextIn} s", color = Muted, fontSize = 12.sp)
+                Text(state.upNext, color = Paper, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Button(onClick = { onUpNext(1) }, colors = ButtonDefaults.buttonColors(containerColor = Amber, contentColor = Ink)) { Text("Play now") }
+                    TextButton(onClick = { onUpNext(0) }) { Text("Cancel", color = Muted) }
+                }
+                if (state.upNextDelete.isNotEmpty()) {
+                    TextButton(onClick = { onUpNext(2) }) { Text("Delete this download (${state.upNextDelete}) and play next", color = Amber) }
+                }
+            }
+        }
+
+        if (state.askDelete.isNotEmpty() && !locked && !state.inPip && state.error.isEmpty()) {
+            Column(
+                Modifier.align(Alignment.Center).widthIn(max = 420.dp).clip(RoundedCornerShape(14.dp)).background(PanelC).padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text("Finished. Delete the download to free ${state.askDelete}?", color = Paper, fontSize = 15.sp, textAlign = TextAlign.Center)
+                Text("It stays in your Drive.", color = Muted, fontSize = 12.sp)
+                Spacer(Modifier.height(14.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(onClick = { onAnswerDelete(true) }, colors = ButtonDefaults.buttonColors(containerColor = Amber, contentColor = Ink)) { Text("Delete") }
+                    TextButton(onClick = { onAnswerDelete(false) }) { Text("Keep", color = Muted) }
+                }
+            }
+        }
+
+        if (!state.inPip && !locked) when (panel) {
             Panel.None -> {}
             Panel.Audio -> {
                 val list = state.tracks.filter { it.kind == TrackKind.Audio }
@@ -627,11 +1263,26 @@ private fun PlayerScreen(
             }
             Panel.Subs -> {
                 val list = state.tracks.filter { it.kind == TrackKind.Sub }
-                val rows = listOf("Off" to list.none { it.selected }) + list.map { trackLabel(it) to it.selected }
+                val canFind = SubSearch.available
+                val actions = listOfNotNull("Text size: ${subScaleLabel(state.subScale)}", "Find subtitles online".takeIf { canFind })
+                val rows = actions.map { it to false } + listOf("Off" to list.none { it.selected }) + list.map { trackLabel(it) to it.selected }
                 PickerPanel("Subtitles", rows, "", { panel = Panel.None }) { i ->
-                    onPickSub(if (i == 0) 0 else list[i - 1].id); panel = Panel.None
+                    when {
+                        i == 0 -> { panel = Panel.SubSize }
+                        canFind && i == 1 -> { onFindSubs(); panel = Panel.SubFind }
+                        i == actions.size -> { onPickSub(0); panel = Panel.None }
+                        else -> { onPickSub(list[i - actions.size - 1].id); panel = Panel.None }
+                    }
                 }
             }
+            Panel.SubSize -> {
+                val rows = SUB_SCALES.map { subScaleLabel(it) to (kotlin.math.abs(it - state.subScale) < 0.001) }
+                PickerPanel("Subtitle size", rows, "", { panel = Panel.None }) { i ->
+                    onSubScale(SUB_SCALES[i]); panel = Panel.None
+                }
+            }
+            Panel.Info -> InfoPanel(state.info) { panel = Panel.None }
+            Panel.SubFind -> SubFindPanel(state, onRetry = onFindSubs, onPick = onPickFound) { panel = Panel.None }
             Panel.Speed -> {
                 PickerPanel("Playback speed", SPEEDS.map { speedLabel(it) to (it == state.speed) }, "", { panel = Panel.None }) { i ->
                     onSpeed(SPEEDS[i]); panel = Panel.None
@@ -669,6 +1320,58 @@ private fun PickerPanel(title: String, rows: List<Pair<String, Boolean>>, empty:
                     ) {
                         Text(label, color = if (selected) Amber else Paper, fontSize = 15.sp, modifier = Modifier.weight(1f))
                         if (selected) Text("\u2713", color = Amber, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SubFindPanel(state: PlayerState, onRetry: () -> Unit, onPick: (SubResult) -> Unit, onDismiss: () -> Unit) {
+    Box(Modifier.fillMaxSize().background(Color(0x88000000)).clickable(onClick = onDismiss), contentAlignment = Alignment.CenterEnd) {
+        Column(
+            Modifier.fillMaxHeight().widthIn(min = 280.dp, max = 420.dp).background(PanelC).clickable(enabled = false) {}.padding(vertical = 12.dp),
+        ) {
+            Text("Find subtitles", color = Paper, fontWeight = FontWeight.Bold, fontSize = 17.sp, modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp))
+            if (state.subNote.isNotEmpty()) Text(state.subNote, color = Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp))
+            if (state.subBusy) {
+                CircularProgressIndicator(Modifier.padding(18.dp).size(28.dp), color = Amber)
+            } else if (state.subResults.isEmpty()) {
+                Text("No subtitles found for this video.", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(18.dp))
+                TextButton(onClick = onRetry, modifier = Modifier.padding(horizontal = 8.dp)) { Text("Search again", color = Amber) }
+            }
+            if (!state.subBusy) LazyColumn {
+                items(state.subResults) { r ->
+                    Column(Modifier.fillMaxWidth().clickable { onPick(r) }.padding(horizontal = 18.dp, vertical = 10.dp)) {
+                        val tags = listOfNotNull(
+                            languageName(r.lang).ifEmpty { r.lang.uppercase() }.ifEmpty { null },
+                            "matches this file".takeIf { r.exact },
+                            "SDH".takeIf { r.hearingImpaired },
+                            r.provider,
+                        )
+                        Text(r.release.ifEmpty { "Subtitle" }, color = if (r.exact) Amber else Paper, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(tags.joinToString(" \u00B7 "), color = Muted, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InfoPanel(rows: List<Pair<String, String>>, onDismiss: () -> Unit) {
+    Box(Modifier.fillMaxSize().background(Color(0x88000000)).clickable(onClick = onDismiss), contentAlignment = Alignment.CenterEnd) {
+        Column(
+            Modifier.fillMaxHeight().widthIn(min = 260.dp, max = 380.dp).background(PanelC).clickable(enabled = false) {}.padding(vertical = 12.dp),
+        ) {
+            Text("Info", color = Paper, fontWeight = FontWeight.Bold, fontSize = 17.sp, modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp))
+            if (rows.isEmpty()) Text("Nothing to show yet.", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(18.dp))
+            LazyColumn {
+                items(rows) { (label, value) ->
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 7.dp)) {
+                        Text(label, color = Muted, fontSize = 12.sp)
+                        Text(value, color = Paper, fontSize = 14.sp)
                     }
                 }
             }

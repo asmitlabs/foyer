@@ -96,8 +96,10 @@ fun FoyerApp(vm: Vm, onSignIn: () -> Unit) {
         Surface(Modifier.fillMaxSize(), color = Ink) {
             when (vm.stage) {
                 Stage.SignedOut -> SignInScreen(vm, onSignIn)
-                Stage.Ready -> LibraryScreen(vm)
+                Stage.Ready -> if (vm.showDownloads) DownloadsScreen(vm) else LibraryScreen(vm)
             }
+            if (vm.stage == Stage.Ready) DownloadDialogs(vm)
+            if (vm.askOsSignIn) OsSignInDialog(vm)
         }
     }
 }
@@ -175,6 +177,8 @@ fun LibraryScreen(vm: Vm) {
             }
             if (vm.loading) CircularProgressIndicator(Modifier.size(20.dp), color = Amber, strokeWidth = 2.dp)
             TextButton(onClick = { vm.load() }) { Text("Refresh", color = Muted) }
+            val active = Downloads.list.count { it.owner == Auth.email && it.status.pending }
+            TextButton(onClick = { vm.showDownloads = true }) { Text(if (active > 0) "Downloads ($active)" else "Downloads", color = if (active > 0) Amber else Muted) }
             Menu(vm)
         }
 
@@ -200,10 +204,11 @@ fun LibraryScreen(vm: Vm) {
                 }
             } else {
                 LazyColumn(contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 4.dp)) {
+                    if (at_home) items(vm.continueWatching, key = { "cw:" + it.id }) { r -> ContinueRow(vm, r) }
                     items(shown, key = { it.id }) { it -> ListRow(vm, it, at_home) }
                 }
             }
-            if (shown.isEmpty() && !vm.loading && vm.loadError.isEmpty()) {
+            if (shown.isEmpty() && !vm.loading && vm.loadError.isEmpty() && !(at_home && vm.continueWatching.isNotEmpty())) {
                 Text(
                     if (at_home) "Nothing here yet. Long-press a folder and choose \"Use as a library\", or ask a friend to share a folder with your Google account." else "(empty)",
                     color = Muted, modifier = Modifier.padding(20.dp), fontSize = 14.sp,
@@ -240,7 +245,26 @@ private fun Menu(vm: Vm) {
                 text = { Text(if (vm.builtIn) "Open videos in another app" else "Use Foyer's built-in player") },
                 onClick = { vm.useBuiltIn(!vm.builtIn); open = false },
             )
-            DropdownMenuItem(text = { Text("Sign out") }, onClick = { open = false; vm.signOut() })
+            if (vm.builtIn) {
+                DropdownMenuItem(
+                    text = { Text(if (vm.pip) "Turn picture-in-picture off" else "Turn picture-in-picture on") },
+                    onClick = { vm.usePip(!vm.pip); open = false },
+                )
+                DropdownMenuItem(
+                    text = { Text(if (vm.backgroundPlay) "Turn background play off" else "Turn background play on") },
+                    onClick = { vm.useBackgroundPlay(!vm.backgroundPlay); open = false },
+                )
+            }
+            if (OpenSubtitles.available) {
+                DropdownMenuItem(
+                    text = { Text(if (vm.osUser.isEmpty()) "Sign in to OpenSubtitles" else "Sign out of OpenSubtitles (${vm.osUser})") },
+                    onClick = { open = false; if (vm.osUser.isEmpty()) vm.askOsSignIn = true else vm.osSignOut() },
+                )
+            }
+            DropdownMenuItem(text = { Text("Sign out") }, onClick = {
+                open = false
+                if (Downloads.mine().isNotEmpty()) vm.askSignOut = true else vm.signOut()
+            })
         }
     }
 }
@@ -256,6 +280,7 @@ private fun ItemMenu(vm: Vm, it: Item, expanded: Boolean, onDismiss: () -> Unit)
                 } else {
                     DropdownMenuItem(text = { Text("Use as a library") }, onClick = { onDismiss(); vm.addLibrary(it) })
                 }
+                DropdownMenuItem(text = { Text("Download videos in this folder") }, onClick = { onDismiss(); vm.askDownloadFolder(it) })
             }
         } else if (it.isVideo) {
             DropdownMenuItem(text = { Text(if (vm.builtIn) "Play" else "Play in another app") }, onClick = { onDismiss(); vm.play(it) })
@@ -263,6 +288,15 @@ private fun ItemMenu(vm: Vm, it: Item, expanded: Boolean, onDismiss: () -> Unit)
                 text = { Text(if (vm.builtIn) "Play in another app" else "Play in Foyer") },
                 onClick = { onDismiss(); if (vm.builtIn) vm.playExternal(it) else vm.playBuiltIn(it) },
             )
+            val d = Downloads.list.firstOrNull { x -> x.id == it.id && x.owner == Auth.email }
+            when {
+                d == null || d.status == DlStatus.Failed -> DropdownMenuItem(
+                    text = { Text(if (it.size > 0) "Download (${humanBytes(it.size)})" else "Download") },
+                    onClick = { onDismiss(); vm.askDownload(it) },
+                )
+                d.status == DlStatus.Done -> DropdownMenuItem(text = { Text("Delete download") }, onClick = { onDismiss(); vm.deleteAsk = listOf(d) })
+                else -> DropdownMenuItem(text = { Text("${d.status.label}: see Downloads") }, onClick = { onDismiss(); vm.showDownloads = true })
+            }
         }
     }
 }
@@ -302,7 +336,8 @@ private fun ListRow(vm: Vm, it: Item, atHome: Boolean) {
             Text(if (it.isDir) "\uD83D\uDCC1" else if (it.isVideo) "\u25B6" else "\u2022", color = if (it.isDir || it.isVideo) Amber else Dim, modifier = Modifier.padding(end = 12.dp))
             Column(Modifier.weight(1f)) {
                 Text(it.name, fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                val sub = if (atHome) it.section else if (it.isDir) "" else humanSize(it.size)
+                val saved = !it.isDir && Downloads.list.any { d -> d.id == it.id && d.owner == Auth.email && d.status == DlStatus.Done }
+                val sub = if (atHome) it.section else if (it.isDir) "" else listOf(humanSize(it.size), if (saved) "Downloaded" else "").filter { s -> s.isNotEmpty() }.joinToString(" \u00B7 ")
                 if (sub.isNotEmpty()) Text(sub, color = Muted, fontSize = 12.sp)
             }
         }
@@ -310,10 +345,58 @@ private fun ListRow(vm: Vm, it: Item, atHome: Boolean) {
     }
 }
 
-private fun humanSize(b: Long): String = when {
-    b < 0 -> ""
-    b >= 1_073_741_824 -> "%.2f GB".format(b / 1_073_741_824.0)
-    b >= 1_048_576 -> "%.1f MB".format(b / 1_048_576.0)
-    b >= 1024 -> "${b / 1024} KB"
-    else -> "$b B"
+@Composable
+private fun ContinueRow(vm: Vm, r: Resume) {
+    var menu by remember { mutableStateOf(false) }
+    Box {
+        Row(
+            Modifier.fillMaxWidth()
+                .combinedClickable(onClick = { vm.playResume(r) }, onLongClick = { menu = true })
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("\u25B6", color = Amber, modifier = Modifier.padding(end = 12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(r.name, fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text("Continue watching \u00B7 ${timeLeftLabel(r.pos, r.duration)}", color = Amber, fontSize = 12.sp)
+            }
+        }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            DropdownMenuItem(text = { Text("Resume") }, onClick = { menu = false; vm.playResume(r) })
+            DropdownMenuItem(text = { Text("Remove from Continue watching") }, onClick = { menu = false; vm.forget(r) })
+        }
+    }
 }
+
+/** Your own OpenSubtitles account. Only the session token it returns is kept on the phone. */
+@Composable
+private fun OsSignInDialog(vm: Vm) {
+    var user by remember { mutableStateOf("") }
+    var pass by remember { mutableStateOf("") }
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = { if (!vm.osBusy) vm.askOsSignIn = false },
+        title = { Text("Sign in to OpenSubtitles") },
+        text = {
+            Column {
+                Text("Signing in raises how many subtitles you can download a day. Foyer keeps only the session, not your password.", color = Muted, fontSize = 13.sp)
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(value = user, onValueChange = { user = it }, singleLine = true, label = { Text("Username") })
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = pass, onValueChange = { pass = it }, singleLine = true, label = { Text("Password") },
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Password),
+                )
+                if (vm.osError.isNotEmpty()) Text(vm.osError, color = Warn, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { vm.osSignIn(user, pass) }, enabled = !vm.osBusy && user.isNotBlank() && pass.isNotEmpty()) {
+                Text(if (vm.osBusy) "Signing in..." else "Sign in", color = Amber)
+            }
+        },
+        dismissButton = { TextButton(onClick = { vm.askOsSignIn = false }, enabled = !vm.osBusy) { Text("Cancel", color = Muted) } },
+    )
+}
+
+private fun humanSize(b: Long): String = humanBytes(b)

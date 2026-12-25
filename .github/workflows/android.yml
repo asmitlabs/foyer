@@ -46,6 +46,8 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           FOYER_ANDROID_CLIENT_ID: ${{ secrets.FOYER_ANDROID_CLIENT_ID }}
           FOYER_TMDB_KEY: ${{ secrets.FOYER_TMDB_KEY }}
+          FOYER_OPENSUBTITLES_KEY: ${{ secrets.FOYER_OPENSUBTITLES_KEY }}
+          FOYER_SUBDL_KEY: ${{ secrets.FOYER_SUBDL_KEY }}
           VERSION_NAME: ${{ github.ref_type == 'tag' && github.ref_name || '0.0.0-ci' }}
           VERSION_CODE: ${{ github.run_number }}
         run: gradle --no-daemon assembleRelease

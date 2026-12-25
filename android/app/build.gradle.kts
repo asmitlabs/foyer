@@ -8,6 +8,9 @@ plugins {
 val clientId = System.getenv("FOYER_ANDROID_CLIENT_ID")?.takeIf { it.isNotBlank() } ?: "000000000000-placeholder.apps.googleusercontent.com"
 val redirectScheme = "com.googleusercontent.apps." + clientId.removeSuffix(".apps.googleusercontent.com")
 val tmdbKey = System.getenv("FOYER_TMDB_KEY") ?: ""
+// Subtitle search providers. Each one is hidden in the app when its key is missing.
+val openSubtitlesKey = System.getenv("FOYER_OPENSUBTITLES_KEY") ?: ""
+val subdlKey = System.getenv("FOYER_SUBDL_KEY") ?: ""
 
 android {
     namespace = "com.asmitlabs.foyer"
@@ -25,6 +28,8 @@ android {
         buildConfigField("String", "CLIENT_ID", "\"$clientId\"")
         buildConfigField("String", "REDIRECT_SCHEME", "\"$redirectScheme\"")
         buildConfigField("String", "TMDB_KEY", "\"$tmdbKey\"")
+        buildConfigField("String", "OPENSUBTITLES_KEY", "\"$openSubtitlesKey\"")
+        buildConfigField("String", "SUBDL_KEY", "\"$subdlKey\"")
     }
 
     buildFeatures {
