@@ -12,6 +12,10 @@ permissions:
 jobs:
   test:
     runs-on: windows-latest
+    # Subtitle search keys are built in like the release build, so the PR build can be tried as is.
+    env:
+      FOYER_OPENSUBTITLES_KEY: ${{ secrets.FOYER_OPENSUBTITLES_KEY }}
+      FOYER_SUBDL_KEY: ${{ secrets.FOYER_SUBDL_KEY }}
     steps:
       - uses: actions/checkout@v7
 
