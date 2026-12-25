@@ -3,6 +3,7 @@
 mod auth;
 mod drive;
 mod hdr;
+mod langs;
 mod mediainfo;
 mod meta;
 mod mpvlib;
@@ -53,6 +54,9 @@ struct Config {
     /// "auto", "always" or "off": when to use the HDR (mpv window) player. See docs/HDR.md.
     #[serde(default = "auto_hdr")]
     hdr_mode: String,
+    /// Audio and subtitle language picked per show, keyed by the show's folder id.
+    #[serde(default)]
+    show_langs: HashMap<String, langs::ShowLang>,
 }
 
 fn auto_hdr() -> String {
@@ -72,7 +76,7 @@ const BUILTIN: &str = "Foyer player (built in)";
 
 impl Default for Config {
     fn default() -> Self {
-        Self { libraries: vec![], player: String::new(), custom_player: String::new(), email: String::new(), posters: true, volume: 100, sub_scale: 100, hdr_mode: auto_hdr() }
+        Self { libraries: vec![], player: String::new(), custom_player: String::new(), email: String::new(), posters: true, volume: 100, sub_scale: 100, hdr_mode: auto_hdr(), show_langs: HashMap::new() }
     }
 }
 
@@ -468,8 +472,26 @@ impl App {
         self.launch(&pname, &exe, &url, &item.name);
     }
 
+    /// mpv per-file options for a video of the folder being played: the show's remembered languages.
+    fn file_options(&self, _item: &drive::Item) -> String {
+        let l = langs::show_key(&self.player_path).and_then(|k| self.cfg.show_langs.get(&k).cloned()).unwrap_or_default();
+        langs::load_options(&l)
+    }
+
+    /// Remembers a language picked by hand for the show that is playing.
+    fn remember_lang(&mut self, audio: Option<&str>, sub: Option<&str>) {
+        let Some(k) = langs::show_key(&self.player_path) else { return };
+        let old = self.cfg.show_langs.get(&k).cloned().unwrap_or_default();
+        let new = langs::merge(&old, audio, sub);
+        if new != old {
+            self.cfg.show_langs.insert(k, new);
+            save_config(&self.cfg);
+        }
+    }
+
     fn start_sdr(&mut self, item: &drive::Item, resume: f64, probe: bool, url: &str) -> Result<(), String> {
-        let mut p = player::Player::new(&self.egui_ctx, url, &item.name, self.cfg.volume as f64, self.cfg.sub_scale as f64 / 100.0, resume)?;
+        let opts = self.file_options(item);
+        let mut p = player::Player::new(&self.egui_ctx, url, &item.name, self.cfg.volume as f64, self.cfg.sub_scale as f64 / 100.0, resume, &opts)?;
         p.probe_hdr = probe;
         self.player = Some(p);
         self.player_item = Some(item.clone());
@@ -478,15 +500,19 @@ impl App {
 
     /// Opens `item` (and its folder as a playlist) in the HDR player. False means it could not start; the note says why.
     fn start_hdr(&mut self, item: &drive::Item, start: f64) -> bool {
-        let (urls, pos): (Vec<String>, usize) = match (self.proxy.as_ref(), self.playlist.iter().position(|i| i.id == item.id)) {
-            (Some(px), Some(pos)) => (self.playlist.iter().map(|i| px.url(&i.id, &i.name)).collect(), pos),
-            (Some(px), None) => {
+        if self.proxy.is_none() {
+            return false;
+        }
+        let pos = match self.playlist.iter().position(|i| i.id == item.id) {
+            Some(p) => p,
+            None => {
                 self.playlist = vec![item.clone()];
-                self.playlist_pos = 0;
-                (vec![px.url(&item.id, &item.name)], 0)
+                0
             }
-            _ => return false,
         };
+        self.playlist_pos = pos;
+        let list = self.playlist.clone();
+        let urls: Vec<(String, String)> = list.iter().map(|i| (self.proxy.as_ref().map(|p| p.url(&i.id, &i.name)).unwrap_or_default(), self.file_options(i))).collect();
         match hdr::HdrPlayer::new(&self.egui_ctx, self.hwnd, &urls, pos, self.cfg.volume as f64, self.cfg.sub_scale as f64 / 100.0, start) {
             Ok(h) => {
                 self.hdr = Some(h);
@@ -532,6 +558,7 @@ impl App {
                 self.set_hdr_fullscreen(ctx, on);
             }
             Some(hdr::HdrMsg::Escape) => self.set_hdr_fullscreen(ctx, false),
+            Some(hdr::HdrMsg::Picked(a, s)) => self.remember_lang(Some(&a), Some(&s)),
             None => {}
         }
         let Some(h) = self.hdr.as_ref() else { return };
@@ -651,8 +678,9 @@ impl App {
         let item = self.playlist[to as usize].clone();
         let start = self.progress.resume_point(&item.id);
         let url = self.proxy.as_ref().map(|p| p.url(&item.id, &item.name)).unwrap_or_default();
+        let opts = self.file_options(&item);
         let ok = match self.player.as_mut() {
-            Some(p) => p.switch_to(&url, &item.name, start),
+            Some(p) => p.switch_to(&url, &item.name, start, &opts),
             None => return,
         };
         match ok {
@@ -1216,6 +1244,12 @@ impl eframe::App for App {
                         self.build_playlist_from(&k, &it);
                     }
                 }
+            }
+        }
+        if let Some((kind, lang)) = self.player.as_mut().and_then(|p| p.take_lang_pick()) {
+            match kind {
+                player::Kind::Audio => self.remember_lang(Some(&lang), None),
+                player::Kind::Sub => self.remember_lang(None, Some(&lang)),
             }
         }
         if let Some(p) = self.player.as_mut() {

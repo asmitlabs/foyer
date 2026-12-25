@@ -100,6 +100,21 @@ pub fn step_sub_scale(cur: f64, delta: f64) -> f64 {
     (((cur + delta) * 100.0).round() / 100.0).clamp(SUB_SCALE_MIN, SUB_SCALE_MAX)
 }
 
+/// Arguments for mpv's `loadfile`, with per-file options (such as "alang=jpn") when there are any.
+pub fn loadfile_args(url: &str, flag: &str, index: i64, opts: &str) -> Vec<String> {
+    let mut v = vec!["loadfile".to_string(), url.to_string(), flag.to_string()];
+    if !opts.is_empty() {
+        v.push(index.to_string());
+        v.push(opts.to_string());
+    }
+    v
+}
+
+fn run_loadfile(api: &Api, h: Handle, args: &[String]) -> Result<(), String> {
+    let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    api.command(h, &refs)
+}
+
 pub fn fmt_time(secs: f64) -> String {
     let s = if secs.is_finite() && secs > 0.0 { secs as u64 } else { 0 };
     let (h, m, s) = (s / 3600, (s / 60) % 60, s % 60);
@@ -263,10 +278,12 @@ pub struct Player {
     info_at: Instant,
     show_info: bool,
     display_hdr: bool,
+    lang_pick: Option<(Kind, String)>,
 }
 
 impl Player {
-    pub fn new(ctx: &egui::Context, url: &str, title: &str, volume: f64, sub_scale: f64, start: f64) -> Result<Player, String> {
+    /// `opts` are mpv per-file options for this video (remembered languages, subtitle files), may be empty.
+    pub fn new(ctx: &egui::Context, url: &str, title: &str, volume: f64, sub_scale: f64, start: f64, opts: &str) -> Result<Player, String> {
         let api = mpvlib::api()?;
         let h = api.create()?;
         mpvlib::base_options(api, h);
@@ -298,7 +315,7 @@ impl Player {
         let sub_scale = sub_scale.clamp(SUB_SCALE_MIN, SUB_SCALE_MAX);
         api.set(h, "sub-scale", &format!("{}", sub_scale));
         api.set(h, "start", &format!("{}", start.max(0.0)));
-        if let Err(e) = api.command(h, &["loadfile", url]) {
+        if let Err(e) = run_loadfile(api, h, &loadfile_args(url, "replace", -1, opts)) {
             api.destroy(h);
             return Err(format!("mpv could not open the video: {}", e));
         }
@@ -340,6 +357,7 @@ impl Player {
             info_at: Instant::now(),
             show_info: false,
             display_hdr: crate::hdr::display_hdr_enabled(),
+            lang_pick: None,
         })
     }
 
@@ -353,10 +371,10 @@ impl Player {
     }
 
     /// Switches to another video in the same mpv instance (no window or player restart).
-    pub fn switch_to(&mut self, url: &str, title: &str, start: f64) -> Result<(), String> {
+    pub fn switch_to(&mut self, url: &str, title: &str, start: f64, opts: &str) -> Result<(), String> {
         self.api.set(self.h, "start", &format!("{}", start.max(0.0)));
         self.finished = false;
-        self.api.command(self.h, &["loadfile", url, "replace"]).map_err(|e| format!("mpv could not open the video: {}", e))?;
+        run_loadfile(self.api, self.h, &loadfile_args(url, "replace", -1, opts)).map_err(|e| format!("mpv could not open the video: {}", e))?;
         self.title = title.to_string();
         self.pos = 0.0;
         self.dur = 0.0;
@@ -513,7 +531,18 @@ impl Player {
         let prop = if kind == Kind::Audio { "aid" } else { "sid" };
         let v = id.map(|i| i.to_string()).unwrap_or_else(|| "no".into());
         self.api.set(self.h, prop, &v);
+        let list = if kind == Kind::Audio { &self.audio } else { &self.subs };
+        let lang = match id {
+            None => "no".to_string(),
+            Some(i) => list.iter().find(|t| t.id == i).map(|t| t.lang.clone()).unwrap_or_default(),
+        };
+        self.lang_pick = Some((kind, lang));
         self.refresh_tracks();
+    }
+
+    /// The language the user just picked by hand (subtitles off is "no"), for remembering it for the show.
+    pub fn take_lang_pick(&mut self) -> Option<(Kind, String)> {
+        self.lang_pick.take()
     }
 
     fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {

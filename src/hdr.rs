@@ -202,18 +202,23 @@ const KEYBINDS: [(&str, &str); 13] = [
 ];
 
 /// Builds the playlist commands: the current item first, later ones appended, earlier ones inserted before it.
-/// Returns (flags-and-url per command) as owned strings so the order can be tested.
-pub fn playlist_commands(urls: &[String], pos: usize) -> Vec<Vec<String>> {
-    if urls.is_empty() {
+/// Each item is (url, mpv per-file options). Returns the commands as owned strings so the order can be tested.
+pub fn playlist_commands(items: &[(String, String)], pos: usize) -> Vec<Vec<String>> {
+    use crate::player::loadfile_args;
+    if items.is_empty() {
         return vec![];
     }
-    let pos = pos.min(urls.len() - 1);
-    let mut out = vec![vec!["loadfile".to_string(), urls[pos].clone(), "replace".to_string()]];
-    for u in &urls[pos + 1..] {
-        out.push(vec!["loadfile".to_string(), u.clone(), "append".to_string()]);
+    let pos = pos.min(items.len() - 1);
+    let mut out = vec![loadfile_args(&items[pos].0, "replace", -1, &items[pos].1)];
+    for (u, o) in &items[pos + 1..] {
+        out.push(loadfile_args(u, "append", -1, o));
     }
-    for (i, u) in urls[..pos].iter().enumerate() {
-        out.push(vec!["loadfile".to_string(), u.clone(), "insert-at".to_string(), i.to_string()]);
+    for (i, (u, o)) in items[..pos].iter().enumerate() {
+        let mut c = vec!["loadfile".to_string(), u.clone(), "insert-at".to_string(), i.to_string()];
+        if !o.is_empty() {
+            c.push(o.clone());
+        }
+        out.push(c);
     }
     out
 }
@@ -411,6 +416,8 @@ pub enum HdrMsg {
     ToggleFullscreen,
     /// Esc: leaves full screen.
     Escape,
+    /// The user picked an audio or subtitle track: the languages playing now (subtitles off is "no").
+    Picked(String, String),
 }
 
 #[derive(Default)]
@@ -441,7 +448,7 @@ pub struct HdrPlayer {
 impl HdrPlayer {
     /// Starts playing `urls[pos]` (the rest of the folder is queued for next / previous episode), inside `parent`
     /// (Foyer's window) when given. `start_secs` resumes inside the first video.
-    pub fn new(ctx: &egui::Context, parent: Option<isize>, urls: &[String], pos: usize, volume: f64, sub_scale: f64, start_secs: f64) -> Result<HdrPlayer, String> {
+    pub fn new(ctx: &egui::Context, parent: Option<isize>, urls: &[(String, String)], pos: usize, volume: f64, sub_scale: f64, start_secs: f64) -> Result<HdrPlayer, String> {
         if urls.is_empty() {
             return Err("nothing to play".into());
         }
@@ -645,6 +652,11 @@ fn run(api: &'static Api, h: Handle, tx: Sender<HdrMsg>, ctx: egui::Context, sto
                         let m = match words.first().map(|w| w.as_str()) {
                             Some("foyer-fullscreen") => Some(HdrMsg::ToggleFullscreen),
                             Some("foyer-escape") => Some(HdrMsg::Escape),
+                            Some("foyer-picked") => {
+                                let a = api.get_string(h, "current-tracks/audio/lang").unwrap_or_default();
+                                let s = if api.get_string(h, "current-tracks/sub/id").is_none() { "no".to_string() } else { api.get_string(h, "current-tracks/sub/lang").unwrap_or_default() };
+                                Some(HdrMsg::Picked(a, s))
+                            }
                             _ => None,
                         };
                         if let Some(m) = m {
@@ -816,7 +828,7 @@ mod tests {
 
     #[test]
     fn playlist_order() {
-        let urls: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
+        let urls: Vec<(String, String)> = ["a", "b", "c", "d"].iter().map(|s| (s.to_string(), String::new())).collect();
         let c = playlist_commands(&urls, 2);
         assert_eq!(c[0], vec!["loadfile", "c", "replace"]);
         assert_eq!(c[1], vec!["loadfile", "d", "append"]);
@@ -824,6 +836,10 @@ mod tests {
         assert_eq!(c[3], vec!["loadfile", "b", "insert-at", "1"]);
         assert_eq!(c.len(), 4);
         assert_eq!(playlist_commands(&urls, 99)[0][1], "d");
+        let with: Vec<(String, String)> = vec![("a".into(), "alang=jpn".into()), ("b".into(), "alang=jpn".into())];
+        let c = playlist_commands(&with, 1);
+        assert_eq!(c[0], vec!["loadfile", "b", "replace", "-1", "alang=jpn"]);
+        assert_eq!(c[1], vec!["loadfile", "a", "insert-at", "0", "alang=jpn"]);
         assert!(playlist_commands(&[], 0).is_empty());
         assert_eq!(playlist_commands(&urls[..1], 0).len(), 1);
     }
