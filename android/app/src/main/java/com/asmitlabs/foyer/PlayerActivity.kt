@@ -714,9 +714,18 @@ private fun PlayerScreen(
     var panel by remember { mutableStateOf(Panel.None) }
     var flash by remember { mutableStateOf("") }
     var locked by remember { mutableStateOf(false) }
+    var lockHint by remember { mutableStateOf(false) }
     var landscape by remember { mutableStateOf(true) }
 
     fun poke() { bump++ }
+
+    fun unlock() {
+        locked = false
+        lockHint = false
+        activity.requestedOrientation = if (landscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        show = true
+        poke()
+    }
 
     // Auto-hide controls a few seconds after the last touch, but never while paused or a panel is open.
     LaunchedEffect(show, bump, state.paused, panel) {
@@ -731,6 +740,13 @@ private fun PlayerScreen(
             flash = ""
         }
     }
+    // While locked, a touch only shows the Unlock button for a moment.
+    LaunchedEffect(lockHint) {
+        if (lockHint) {
+            delay(2500)
+            lockHint = false
+        }
+    }
 
     // The PiP window is too small for controls: show only the picture.
     LaunchedEffect(state.inPip) {
@@ -741,6 +757,8 @@ private fun PlayerScreen(
     }
 
     BackHandler(enabled = panel != Panel.None) { panel = Panel.None }
+    // Locked means locked: Back shows the Unlock button instead of leaving the player.
+    BackHandler(enabled = locked) { lockHint = true }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(
@@ -752,7 +770,11 @@ private fun PlayerScreen(
         // Gesture layer: tap toggles controls, double tap seeks, vertical drag changes brightness (left) or volume (right).
         if (!state.inPip) Box(
             Modifier.fillMaxSize()
-                .pointerInput(Unit) {
+                .pointerInput(locked) {
+                    if (locked) {
+                        detectTapGestures(onTap = { lockHint = true }, onDoubleTap = { lockHint = true }, onLongPress = { lockHint = true })
+                        return@pointerInput
+                    }
                     detectTapGestures(
                         onTap = { if (panel != Panel.None) panel = Panel.None else show = !show },
                         onDoubleTap = { o ->
@@ -762,7 +784,9 @@ private fun PlayerScreen(
                         },
                     )
                 }
-                .pointerInput(Unit) {
+                .pointerInput(locked) {
+                    // No brightness or volume swipes while locked.
+                    if (locked) return@pointerInput
                     var left = true
                     var acc = 0f
                     detectVerticalDragGestures(
@@ -801,7 +825,17 @@ private fun PlayerScreen(
             }
         }
 
-        if (show && state.error.isEmpty() && !state.inPip) {
+        if (locked && lockHint && !state.inPip) {
+            Row(
+                Modifier.align(Alignment.TopCenter).padding(top = 16.dp).clip(RoundedCornerShape(24.dp)).background(Color(0xCC000000)).padding(horizontal = 14.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Screen locked", color = Muted, fontSize = 13.sp)
+                TextButton(onClick = { unlock() }) { Text("Unlock", color = Amber, fontWeight = FontWeight.Bold) }
+            }
+        }
+
+        if (show && !locked && state.error.isEmpty() && !state.inPip) {
             // Top bar
             Row(
                 Modifier.align(Alignment.TopCenter).fillMaxWidth().background(Color(0x99000000)).padding(horizontal = 8.dp, vertical = 6.dp),
@@ -816,11 +850,13 @@ private fun PlayerScreen(
                     poke()
                 }) { Text("Rotate", color = Muted) }
                 TextButton(onClick = {
-                    locked = !locked
-                    activity.requestedOrientation = if (locked) ActivityInfo.SCREEN_ORIENTATION_LOCKED
-                    else if (landscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-                    poke()
-                }) { Text(if (locked) "Unlock" else "Lock", color = if (locked) Amber else Muted) }
+                    // Lock the screen: hide the controls, ignore every gesture and keep the current rotation.
+                    locked = true
+                    lockHint = true
+                    show = false
+                    panel = Panel.None
+                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
+                }) { Text("Lock", color = Muted) }
                 if (canPip) TextButton(onClick = onPip) { Text("PiP", color = Muted) }
                 TextButton(onClick = { panel = Panel.Audio; poke() }) { Text("Audio", color = Muted) }
                 TextButton(onClick = { panel = Panel.Subs; poke() }) { Text("Subtitles", color = Muted) }
@@ -853,7 +889,7 @@ private fun PlayerScreen(
             }
         }
 
-        if (state.askDelete.isNotEmpty() && !state.inPip && state.error.isEmpty()) {
+        if (state.askDelete.isNotEmpty() && !locked && !state.inPip && state.error.isEmpty()) {
             Column(
                 Modifier.align(Alignment.Center).widthIn(max = 420.dp).clip(RoundedCornerShape(14.dp)).background(PanelC).padding(20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -868,7 +904,7 @@ private fun PlayerScreen(
             }
         }
 
-        if (!state.inPip) when (panel) {
+        if (!state.inPip && !locked) when (panel) {
             Panel.None -> {}
             Panel.Audio -> {
                 val list = state.tracks.filter { it.kind == TrackKind.Audio }
