@@ -20,6 +20,7 @@ rand = "0.8"
 keyring = { version = "3", features = ["windows-native"] }
 webbrowser = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+raw-window-handle = "0.6"
 
 [profile.release]
 opt-level = 3

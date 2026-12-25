@@ -201,8 +201,13 @@ struct App {
     hdr: Option<hdr::HdrPlayer>,
     /// Open this video in the HDR window as soon as the built-in player has finished closing (item, seconds).
     pending_hdr: Option<(drive::Item, f64)>,
-    /// Open this video in the built-in player again (HDR window failed), at this many seconds.
+    /// Open this video in the built-in player again (HDR player failed), at this many seconds.
     pending_sdr: Option<(drive::Item, f64)>,
+    /// Foyer's window handle (HWND): the HDR player draws inside it.
+    hwnd: Option<isize>,
+    /// Whether the HDR player put Foyer's window in full screen.
+    hdr_fullscreen: bool,
+    hdr_focused: bool,
     // posters
     has_tmdb: bool,
     req_tx: Sender<meta::Req>,
@@ -253,6 +258,13 @@ impl App {
         let (out_tx, out_rx) = channel();
         let gen = Arc::new(AtomicU64::new(0));
         let has_tmdb = meta::api_key().is_some();
+        let hwnd = {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            cc.window_handle().ok().and_then(|h| match h.as_raw() {
+                RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+                _ => None,
+            })
+        };
         meta::spawn_worker(req_rx, out_tx, gen.clone(), cc.egui_ctx.clone());
         Self {
             tx,
@@ -283,6 +295,9 @@ impl App {
             hdr: None,
             pending_hdr: None,
             pending_sdr: None,
+            hwnd,
+            hdr_fullscreen: false,
+            hdr_focused: true,
             has_tmdb,
             req_tx,
             out_rx,
@@ -460,14 +475,18 @@ impl App {
         Ok(())
     }
 
-    /// Opens `item` (and its folder as a playlist) in the HDR window. False means it could not start; the note says why.
+    /// Opens `item` (and its folder as a playlist) in the HDR player. False means it could not start; the note says why.
     fn start_hdr(&mut self, item: &drive::Item, start: f64) -> bool {
         let (urls, pos): (Vec<String>, usize) = match (self.proxy.as_ref(), self.playlist.iter().position(|i| i.id == item.id)) {
             (Some(px), Some(pos)) => (self.playlist.iter().map(|i| px.url(&i.id, &i.name)).collect(), pos),
-            (Some(px), None) => (vec![px.url(&item.id, &item.name)], 0),
+            (Some(px), None) => {
+                self.playlist = vec![item.clone()];
+                self.playlist_pos = 0;
+                (vec![px.url(&item.id, &item.name)], 0)
+            }
             _ => return false,
         };
-        match hdr::HdrPlayer::new(&self.egui_ctx, &urls, pos, &item.name, self.cfg.volume as f64, self.cfg.sub_scale as f64 / 100.0, start) {
+        match hdr::HdrPlayer::new(&self.egui_ctx, self.hwnd, &urls, pos, self.cfg.volume as f64, self.cfg.sub_scale as f64 / 100.0, start) {
             Ok(h) => {
                 self.hdr = Some(h);
                 self.player_item = Some(item.clone());
@@ -475,58 +494,96 @@ impl App {
                 true
             }
             Err(e) => {
-                self.note = format!("The HDR window is not available ({}). Using the built-in player.", e);
+                self.note = format!("The HDR player is not available ({}). Using the SDR player.", e);
                 false
             }
         }
     }
 
-    /// Runs once per frame while the HDR window is open (or a hand-over between players is waiting).
+    /// Runs once per frame while the HDR player is open (or a hand-over between players is waiting). mpv draws the
+    /// video and the controls in its own child window over Foyer's, so Foyer only shows a backdrop under it.
     fn hdr_tick(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let msg = self.hdr.as_mut().and_then(|h| h.poll());
+        self.record_hdr_progress(false);
         match msg {
             Some(hdr::HdrMsg::Closed) => {
+                self.record_hdr_progress(true);
                 if let Some(h) = self.hdr.take() {
                     self.cfg.volume = h.volume().round().clamp(0.0, 130.0) as u32;
                     self.cfg.sub_scale = (h.sub_scale() * 100.0).round().clamp(30.0, 400.0) as u32;
                     save_config(&self.cfg);
                 }
                 self.player_item = None;
+                self.set_hdr_fullscreen(ctx, false);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
             Some(hdr::HdrMsg::Failed(e)) => {
                 let pos = self.hdr.as_ref().map(|h| h.position()).unwrap_or(0.0);
                 self.hdr = None;
-                self.note = format!("The HDR window could not show video ({}). Using the built-in player.", e);
+                self.set_hdr_fullscreen(ctx, false);
+                self.note = format!("The HDR player could not show video ({}). Using the SDR player.", e);
                 if let Some(it) = self.player_item.take() {
                     self.pending_sdr = Some((it, pos));
                 }
             }
+            Some(hdr::HdrMsg::ToggleFullscreen) => {
+                let on = !self.hdr_fullscreen;
+                self.set_hdr_fullscreen(ctx, on);
+            }
+            Some(hdr::HdrMsg::Escape) => self.set_hdr_fullscreen(ctx, false),
             None => {}
         }
         let Some(h) = self.hdr.as_ref() else { return };
-        let mut back = false;
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space((ui.available_height() * 0.3).max(20.0));
-                ui.label(RichText::new(h.title.clone()).size(20.0).strong().color(PAPER));
-                ui.add_space(6.0);
-                let line = if h.display_hdr { "Playing in the HDR window. HDR videos are sent to your display as HDR." } else { "Playing in the HDR window. Windows HDR is off, so HDR videos are tone-mapped to SDR." };
-                ui.label(RichText::new(line).color(MUTED));
-                ui.label(RichText::new("Controls are in that window: Space pause, F full screen, < and > or Page Up / Page Down previous / next episode, [ and ] subtitle size, Q close.").size(12.0).color(DIM));
-                ui.add_space(14.0);
-                if ui.button("Close the HDR window").clicked() {
-                    back = true;
-                }
-            });
-        });
-        if back {
-            h.close();
+        // Clicking Foyer's title bar or switching back to it gives Foyer the keyboard; hand it back to mpv.
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.hdr_focused {
+            h.focus();
         }
-        ctx.request_repaint_after(std::time::Duration::from_millis(300));
+        self.hdr_focused = focused;
+        let shown = h.shown();
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(Color32::BLACK)).show(ui, |ui| {
+            if !shown {
+                ui.centered_and_justified(|ui| ui.label(RichText::new("Opening...").size(20.0).color(PAPER)));
+            }
+        });
+        ctx.request_repaint_after(std::time::Duration::from_millis(if shown { 250 } else { 50 }));
     }
 
-    /// Hands over between the built-in player and the HDR window once the old one has finished closing.
+    fn set_hdr_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        if self.hdr_fullscreen == on {
+            return;
+        }
+        self.hdr_fullscreen = on;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+        if let Some(h) = self.hdr.as_ref() {
+            h.set("user-data/foyer/fullscreen", if on { "yes" } else { "no" });
+        }
+    }
+
+    /// Saves progress for the HDR player's current video (every few seconds, or now with `force`), and marks the
+    /// ones it played to the end as watched.
+    fn record_hdr_progress(&mut self, force: bool) {
+        let Some(h) = self.hdr.as_ref() else { return };
+        for i in h.take_finished() {
+            if let Some(it) = self.playlist.get(i) {
+                self.progress.mark_watched(&it.id, &it.name, &it.mime, it.size, &self.player_path);
+            }
+        }
+        if force || self.progress_saved.elapsed() >= std::time::Duration::from_secs(5) {
+            if let Some((i, pos, dur)) = h.progress() {
+                let it = if self.playlist.is_empty() { self.player_item.clone() } else { self.playlist.get(i).cloned() };
+                if let Some(it) = it {
+                    if pos >= 5.0 {
+                        self.progress.record(&it.id, &it.name, &it.mime, it.size, &self.player_path, pos, dur, false);
+                    }
+                }
+            }
+            self.progress.save_if_dirty();
+            self.progress_saved = std::time::Instant::now();
+        }
+    }
+
+    /// Hands over between the SDR player and the HDR player once the old one has finished closing.
     fn run_pending(&mut self) {
         if self.player.is_some() || self.closing.is_some() || self.hdr.is_some() {
             return;
