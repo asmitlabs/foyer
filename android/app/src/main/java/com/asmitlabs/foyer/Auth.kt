@@ -52,7 +52,8 @@ object Auth {
             Uri.parse(BuildConfig.REDIRECT_SCHEME + ":/oauth2redirect"),
         )
             .setScope(SCOPE)
-            .setAdditionalParameters(mapOf("access_type" to "offline", "prompt" to "consent"))
+            .setPrompt(AuthorizationRequest.Prompt.CONSENT)
+            .setAdditionalParameters(mapOf("access_type" to "offline"))
             .build()
         return service.getAuthorizationRequestIntent(request)
     }
