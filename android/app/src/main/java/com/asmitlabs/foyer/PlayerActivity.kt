@@ -141,6 +141,9 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
     private var folder = ""
     private var siblings: List<Item>? = null
     private var langApplied = false
+    private var fileLoaded = false
+    private var sidecarsLoaded = false
+    private val addedSubs = HashSet<String>()
     private var next: Item? = null
     private val countdown = object : Runnable {
         override fun run() {
@@ -330,6 +333,9 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
     private fun startPlayback(m: MPVLib) {
         requestAudioFocus()
         langApplied = false
+        fileLoaded = false
+        sidecarsLoaded = false
+        addedSubs.clear()
         if (!backgroundService && prefs.getBoolean(PREF_BACKGROUND, true)) backgroundService = PlaybackService.start(this)
         val saved = prefs.getLong(resumeKey(item!!.id), 0L).toDouble()
         val start = resumeStart(saved, 0.0)
@@ -447,6 +453,47 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                 Downloads.mine().filter { it.folder == folder && it.status == DlStatus.Done && Downloads.localFile(it.id) != null }
                     .map { Item(it.id, it.name, "video/*", it.size, "") }
             }
+            loadSidecars()
+        }
+    }
+
+    // ---- Subtitle files next to the video ----
+
+    /** Adds the .srt/.ass/.ssa/.vtt files that sit beside this video in Drive (saved on the phone, so offline too). */
+    private fun loadSidecars() {
+        val cur = item ?: return
+        if (sidecarsLoaded || !fileLoaded) return
+        // Online, wait for the folder listing; offline (or no folder) the saved copies are all there is.
+        if (folder.isNotEmpty() && folder != "home" && siblings == null) return
+        sidecarsLoaded = true
+        lifecycleScope.launch {
+            siblings?.let { runCatching { SubCache.fetchSidecars(this@PlayerActivity, cur, it) } }
+            if (item?.id == cur.id) addSubFiles(cur, SubCache.files(this@PlayerActivity, cur.id))
+        }
+    }
+
+    /** Hands saved subtitle files to mpv, then picks one if the user hasn't already chosen. */
+    private fun addSubFiles(cur: Item, files: List<java.io.File>) {
+        val m = live() ?: return
+        val subs = sidecarsFor(cur.name, files.map { Item(it.absolutePath, it.name, "text/plain", it.length(), "") })
+        var added = false
+        for (s in subs) {
+            if (!addedSubs.add(s.item.id)) continue
+            val args = if (s.lang.isNotEmpty()) arrayOf("sub-add", s.item.id, "auto", sidecarTitle(s), s.lang) else arrayOf("sub-add", s.item.id, "auto", sidecarTitle(s))
+            runCatching { m.command(args) }
+            added = true
+        }
+        if (!added) return
+        val count = m.getPropertyInt("track-list/count") ?: return
+        state.tracks = parseTracks(count) { m.getPropertyString(it) }
+        langApplied = false
+        applyLanguages()
+        // Nothing chosen yet and no "off" remembered for this show: use the phone's language, or the only file there is.
+        val remembered = prefs.getString(langKey(folder), null)?.let { runCatching { JSONObject(it).optString("sub") }.getOrNull() }.orEmpty()
+        if (remembered.isEmpty() && state.tracks.none { it.kind == TrackKind.Sub && it.selected }) {
+            val external = state.tracks.filter { it.kind == TrackKind.Sub && it.external }
+            val pick = pickTrack(external, TrackKind.Sub, java.util.Locale.getDefault().language) ?: external.singleOrNull()?.id
+            pick?.let { m.setPropertyString("sid", it.toString()) }
         }
     }
 
@@ -575,7 +622,13 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
     // ---- Events from mpv. These arrive on mpv's own thread, so hop to main. ----
 
     override fun event(eventId: Int) {
-        if (eventId == MpvEvent.MPV_EVENT_FILE_LOADED) main.post { refreshTracks(); applyHdr(); applyLanguages() }
+        if (eventId == MpvEvent.MPV_EVENT_FILE_LOADED) main.post {
+            refreshTracks()
+            applyHdr()
+            applyLanguages()
+            fileLoaded = true
+            loadSidecars()
+        }
     }
 
     private var hdrDisplay = DisplayHdr.NONE
