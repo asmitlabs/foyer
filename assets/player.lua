@@ -86,6 +86,7 @@ end
 
 local function controls_visible(top_h, bottom_y)
     if mp.get_property_bool('pause', false) or mp.get_property_bool('idle-active', false) or drag then return true end
+    if ud('find') ~= '' then return true end
     if not mp.get_property_bool('vo-configured', false) then return true end
     if mouse.inside and (mouse.y <= top_h or mouse.y >= bottom_y) then return true end
     return mp.get_time() - last_active < HIDE_AFTER
@@ -184,7 +185,11 @@ local function render()
         if sub == '' then sub = 'Off' end
         text(x, vy, 4, tsz, MUTED, 'Subtitles')
         x = x + text_w('Subtitles', tsz) + gap
-        x = button(x, row2, h2, shorten(sub, 22), s, function() mp.command('cycle sub'); msg('foyer-picked') end) + gap * 2
+        x = button(x, row2, h2, shorten(sub, 22), s, function() mp.command('cycle sub'); msg('foyer-picked') end) + gap
+        if ud('can-find') == 'yes' then
+            x = button(x, row2, h2, 'Find', s, function() msg('foyer-find') end) + gap
+        end
+        x = x + gap
         x = button(x, row2, h2, 'A-', s, function() mp.command('add sub-scale -0.1') end) + gap
         local scale = mp.get_property_number('sub-scale', 1) or 1
         text(x, vy, 4, tsz, MUTED, string.format('%d%%', math.floor(scale * 100 + 0.5)))
@@ -194,6 +199,38 @@ local function render()
         local fl = ud('fullscreen') == 'yes' and 'Exit full screen' or 'Full screen'
         local fw = math.floor(text_w(fl, 14 * s) + 22 * s)
         button(W - pad - fw, row2, h2, fl, s, function() msg('foyer-fullscreen') end)
+    end
+
+    -- Find subtitles: Foyer searches and sends "busy or not", a note, then one line per result.
+    local find = ud('find')
+    if find ~= '' then
+        local lines = {}
+        for line in (find .. '\n'):gmatch('([^\n]*)\n') do lines[#lines + 1] = line end
+        local busy, note = lines[1] == 'busy', lines[2] or ''
+        local rows = {}
+        for i = 3, math.min(#lines, 14) do
+            if lines[i] ~= '' then rows[#rows + 1] = lines[i] end
+        end
+        local lh = math.floor(26 * s)
+        local fw = math.min(math.floor(640 * s), W - 2 * pad)
+        local fh = math.floor(70 * s) + #rows * lh
+        local fx, fy = pad, bottom_y - math.floor(8 * s) - fh
+        rect(fx, fy, fx + fw, fy + fh, INK, '0C')
+        hit(fx, fy, fx + fw, fy + fh, function() end)
+        text(fx + 14 * s, fy + 20 * s, 4, math.floor(15 * s), AMBER, busy and 'Find subtitles - searching...' or 'Find subtitles', true)
+        local cw = math.floor(text_w('Close', 14 * s) + 22 * s)
+        button(fx + fw - cw - 10 * s, fy + 6 * s, math.floor(28 * s), 'Close', s, function() msg('foyer-find-close') end)
+        if note ~= '' then text(fx + 14 * s, fy + 46 * s, 4, math.floor(12 * s), MUTED, shorten(note, 100)) end
+        for i, r in ipairs(rows) do
+            local ry = fy + math.floor(60 * s) + (i - 1) * lh
+            local hover = over(fx, ry, fx + fw, ry + lh)
+            if hover and not busy then rect(fx + 4 * s, ry, fx + fw - 4 * s, ry + lh, RAISED, '00') end
+            text(fx + 14 * s, ry + lh / 2, 4, math.floor(13 * s), busy and DIM or PAPER, shorten(r, 90))
+            if not busy then
+                local n = i - 1
+                hit(fx, ry, fx + fw, ry + lh, function() msg('foyer-find-pick', tostring(n)) end)
+            end
+        end
     end
 
     if info_open and ud('info') ~= '' then
@@ -283,7 +320,7 @@ mp.register_script_message('foyer-info', function()
 end)
 
 for _, p in ipairs({ 'pause', 'volume', 'mute', 'sub-scale', 'media-title', 'osd-dimensions', 'vo-configured',
-    'user-data/foyer/badge', 'user-data/foyer/info', 'user-data/foyer/audio', 'user-data/foyer/sub', 'user-data/foyer/fullscreen' }) do
+    'user-data/foyer/badge', 'user-data/foyer/info', 'user-data/foyer/audio', 'user-data/foyer/sub', 'user-data/foyer/fullscreen', 'user-data/foyer/find', 'user-data/foyer/can-find' }) do
     mp.observe_property(p, 'native', function() render() end)
 end
 

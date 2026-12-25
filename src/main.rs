@@ -65,6 +65,11 @@ struct Config {
     /// What happens to a download once it has been watched: "keep", "ask" or "delete".
     #[serde(default = "ask")]
     after_watch: String,
+    /// OpenSubtitles account name and API host after signing in (the session token is in Credential Manager).
+    #[serde(default)]
+    os_user: String,
+    #[serde(default)]
+    os_base: String,
 }
 
 fn ask() -> String {
@@ -88,7 +93,7 @@ const BUILTIN: &str = "Foyer player (built in)";
 
 impl Default for Config {
     fn default() -> Self {
-        Self { libraries: vec![], player: String::new(), custom_player: String::new(), email: String::new(), posters: true, volume: 100, sub_scale: 100, hdr_mode: auto_hdr(), show_langs: HashMap::new(), download_dir: String::new(), after_watch: ask() }
+        Self { libraries: vec![], player: String::new(), custom_player: String::new(), email: String::new(), posters: true, volume: 100, sub_scale: 100, hdr_mode: auto_hdr(), show_langs: HashMap::new(), download_dir: String::new(), after_watch: ask(), os_user: String::new(), os_base: String::new() }
     }
 }
 
@@ -174,6 +179,8 @@ enum Msg {
     List(String, Result<Vec<drive::Item>, String>),
     /// A folder's listing fetched to download its videos: (folder id, folder name, result).
     FolderToDownload(String, String, Result<Vec<drive::Item>, String>),
+    /// OpenSubtitles sign-in finished: (user name, API host) or why not.
+    OsSignedIn(Result<(String, String), String>),
 }
 
 /// Videos waiting for the user's OK before they are queued for download, with their Drive folder.
@@ -249,6 +256,14 @@ struct App {
     ask_delete: Vec<String>,
     signing_out: bool,
     dl_dir_edit: String,
+    finder: subs::Finder,
+    /// What the HDR player's search panel was last sent, so it is only sent when it changes.
+    find_sent: String,
+    os_dialog: bool,
+    os_user_edit: String,
+    os_pass_edit: String,
+    os_busy: bool,
+    os_msg: String,
     // posters
     has_tmdb: bool,
     req_tx: Sender<meta::Req>,
@@ -350,6 +365,13 @@ impl App {
             ask_delete: vec![],
             signing_out: false,
             dl_dir_edit: String::new(),
+            finder: subs::Finder::default(),
+            find_sent: String::new(),
+            os_dialog: false,
+            os_user_edit: String::new(),
+            os_pass_edit: String::new(),
+            os_busy: false,
+            os_msg: String::new(),
             has_tmdb,
             req_tx,
             out_rx,
@@ -420,6 +442,20 @@ impl App {
                     self.stage = if ok { Stage::Ready } else { Stage::SignedOut };
                     if ok {
                         self.downloads.set_account(&self.cfg.email);
+                    }
+                }
+                Msg::OsSignedIn(r) => {
+                    self.os_busy = false;
+                    self.os_pass_edit.clear();
+                    match r {
+                        Ok((user, base)) => {
+                            self.cfg.os_user = user;
+                            self.cfg.os_base = base;
+                            save_config(&self.cfg);
+                            self.os_msg.clear();
+                            self.os_dialog = false;
+                        }
+                        Err(e) => self.os_msg = e,
                     }
                 }
                 Msg::FolderToDownload(id, name, r) => match r {
@@ -549,12 +585,39 @@ impl App {
         let l = langs::show_key(&self.player_path).and_then(|k| self.cfg.show_langs.get(&k).cloned()).unwrap_or_default();
         let mut opts = vec![langs::load_options(&l)];
         let folder = self.player_path.last().and_then(|p| self.cache.get(&p.0));
+        let mut files: Vec<String> = vec![];
         if let (Some(folder), Some(px)) = (folder, self.proxy.as_ref()) {
-            let urls: Vec<String> = subs::sidecars(item, folder).iter().map(|s| px.url(&s.id, &s.name)).collect();
-            opts.push(subs::load_option(&urls));
+            files.extend(subs::sidecars(item, folder).iter().map(|s| px.url(&s.id, &s.name)));
         }
+        // Subtitles found online earlier for this video.
+        files.extend(subs::cached(&item.id));
+        opts.push(subs::load_option(&files));
         opts.retain(|o| !o.is_empty());
         opts.join(",")
+    }
+
+    /// Starts a subtitle search for `item` (OpenSubtitles first, SubDL as the fallback).
+    fn find_subs(&mut self, item: &drive::Item) {
+        let remembered = langs::show_key(&self.player_path).and_then(|k| self.cfg.show_langs.get(&k).map(|l| l.sub.clone())).unwrap_or_default();
+        let t = subs::Target {
+            id: item.id.clone(),
+            name: item.name.clone(),
+            size: item.size,
+            local: self.downloads.local_file(&item.id),
+            folder: self.player_path.last().map(|p| p.1.clone()).unwrap_or_default(),
+            remembered,
+        };
+        self.finder.search(t, self.google.clone(), self.cfg.os_user.clone(), self.cfg.os_base.clone());
+    }
+
+    fn pick_sub(&mut self, n: usize) {
+        self.finder.pick(n, self.google.clone(), self.cfg.os_user.clone(), self.cfg.os_base.clone());
+    }
+
+    /// The HDR player's current video.
+    fn hdr_item(&self) -> Option<drive::Item> {
+        let h = self.hdr.as_ref()?;
+        self.playlist.get(h.index()).cloned().or_else(|| self.player_item.clone())
     }
 
     /// Remembers a language picked by hand for the show that is playing.
@@ -594,6 +657,10 @@ impl App {
         let urls: Vec<(String, String)> = list.iter().map(|i| (self.media_url(i), self.file_options(i))).collect();
         match hdr::HdrPlayer::new(&self.egui_ctx, self.hwnd, &urls, pos, self.cfg.volume as f64, self.cfg.sub_scale as f64 / 100.0, start) {
             Ok(h) => {
+                if subs::can_find() {
+                    h.set("user-data/foyer/can-find", "yes");
+                }
+                self.find_sent.clear();
                 self.hdr = Some(h);
                 self.player_item = Some(item.clone());
                 self.note.clear();
@@ -638,9 +705,39 @@ impl App {
             }
             Some(hdr::HdrMsg::Escape) => self.set_hdr_fullscreen(ctx, false),
             Some(hdr::HdrMsg::Picked(a, s)) => self.remember_lang(Some(&a), Some(&s)),
+            Some(hdr::HdrMsg::Find) => {
+                if let Some(it) = self.hdr_item() {
+                    self.find_subs(&it);
+                }
+            }
+            Some(hdr::HdrMsg::FindPick(n)) => self.pick_sub(n),
+            Some(hdr::HdrMsg::FindClose) => self.finder.close(),
             None => {}
         }
+        // The subtitle search panel, drawn by the HDR player's script.
+        let cur = self.hdr_item().map(|i| i.id).unwrap_or_default();
+        let v = self.finder.view();
+        let text = if v.open && v.video_id == cur {
+            let mut lines = vec![if v.busy { "busy".to_string() } else { String::new() }, v.note.replace('\n', " ")];
+            lines.extend(v.results.iter().take(12).map(|r| r.label()));
+            lines.join("\n")
+        } else {
+            String::new()
+        };
+        if let Some(l) = self.finder.take_loaded() {
+            if l.video_id == cur {
+                if let Some(h) = self.hdr.as_ref() {
+                    h.command(&["sub-add", &l.path, "select", &l.title, &l.lang]);
+                }
+                let lang = l.lang.clone();
+                self.remember_lang(None, Some(&lang));
+            }
+        }
         let Some(h) = self.hdr.as_ref() else { return };
+        if text != self.find_sent {
+            h.set("user-data/foyer/find", &text);
+            self.find_sent = text;
+        }
         // Clicking Foyer's title bar or switching back to it gives Foyer the keyboard; hand it back to mpv.
         let focused = ctx.input(|i| i.focused);
         if focused && !self.hdr_focused {
@@ -1090,6 +1187,10 @@ impl App {
                 if sel != cur {
                     self.cfg.hdr_mode = sel.key().to_string();
                     save_config(&self.cfg);
+                }
+                if !subs::opensubtitles_key().is_empty() && ui.button("Subtitle account").on_hover_text("Sign in to OpenSubtitles for more subtitle downloads a day").clicked() {
+                    self.os_dialog = true;
+                    self.os_msg.clear();
                 }
                 ui.label(RichText::new(self.note.clone()).color(MUTED));
             });
@@ -1585,6 +1686,65 @@ impl App {
                     }
                 }
             }
+        } else if self.os_dialog {
+            let signed_in = auth::secret_get("opensubtitles").is_some() && !self.cfg.os_user.is_empty();
+            let mut close = false;
+            let mut sign_in = false;
+            egui::Modal::new(egui::Id::unique("foyer-os-account")).show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.label(RichText::new("OpenSubtitles account").strong().size(16.0));
+                ui.add_space(6.0);
+                if signed_in {
+                    ui.label(format!("Signed in as {}.", self.cfg.os_user));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Sign out").clicked() {
+                            subs::os_sign_out();
+                            self.cfg.os_user.clear();
+                            self.cfg.os_base.clear();
+                            save_config(&self.cfg);
+                        }
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                } else {
+                    ui.label("Find subtitles works without an account, with a few downloads a day. Signing in to your own OpenSubtitles account gives you more. Foyer keeps only the sign-in session, not your password.");
+                    ui.add_space(6.0);
+                    ui.add(egui::TextEdit::singleline(&mut self.os_user_edit).hint_text("Username").desired_width(260.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.os_pass_edit).password(true).hint_text("Password").desired_width(260.0));
+                    if !self.os_msg.is_empty() {
+                        ui.colored_label(WARN, &self.os_msg);
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let ready = !self.os_busy && !self.os_user_edit.trim().is_empty() && !self.os_pass_edit.is_empty();
+                        if ui.add_enabled(ready, egui::Button::new(RichText::new("Sign in").color(INK).strong()).fill(AMBER)).clicked() {
+                            sign_in = true;
+                        }
+                        if self.os_busy {
+                            ui.spinner();
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                }
+            });
+            if sign_in {
+                self.os_busy = true;
+                self.os_msg.clear();
+                let (tx, ctx2, user, pass) = (self.tx.clone(), ctx.clone(), self.os_user_edit.trim().to_string(), self.os_pass_edit.clone());
+                std::thread::spawn(move || {
+                    let r = subs::os_sign_in(&user, &pass).map(|base| (user, base));
+                    let _ = tx.send(Msg::OsSignedIn(r));
+                    ctx2.request_repaint();
+                });
+            }
+            if close {
+                self.os_dialog = false;
+                self.os_pass_edit.clear();
+            }
         } else if self.signing_out {
             let mut answer: Option<Option<bool>> = None;
             egui::Modal::new(egui::Id::unique("foyer-sign-out")).show(ctx, |ui| {
@@ -1733,12 +1893,35 @@ impl eframe::App for App {
                 player::Kind::Sub => self.remember_lang(None, Some(&lang)),
             }
         }
+        if let Some(l) = self.finder.take_loaded() {
+            if self.player_item.as_ref().map(|i| i.id == l.video_id).unwrap_or(false) {
+                if let Some(p) = self.player.as_mut() {
+                    p.add_sub(&l.path, &l.title, &l.lang);
+                }
+                let lang = l.lang.clone();
+                self.remember_lang(None, Some(&lang));
+            }
+        }
+        let find_view = self.finder.view();
+        let cur_id = self.player_item.as_ref().map(|i| i.id.clone()).unwrap_or_default();
         if let Some(p) = self.player.as_mut() {
+            p.can_find = subs::can_find();
+            p.find = if find_view.video_id == cur_id { Some(find_view) } else { None };
             match p.show(ui) {
                 player::Action::None => {}
                 player::Action::Close => self.end_player(&ctx, None),
                 player::Action::External(m) => self.end_player(&ctx, Some(m)),
-                player::Action::Step(d) => self.step_player(d),
+                player::Action::Step(d) => {
+                    self.finder.close();
+                    self.step_player(d)
+                }
+                player::Action::FindSubs => {
+                    if let Some(it) = self.player_item.clone() {
+                        self.find_subs(&it);
+                    }
+                }
+                player::Action::PickSub(n) => self.pick_sub(n),
+                player::Action::CloseFind => self.finder.close(),
                 player::Action::SwitchHdr(pos) => {
                     if let Some(it) = self.player_item.clone() {
                         self.end_player(&ctx, None);

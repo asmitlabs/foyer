@@ -237,6 +237,11 @@ pub enum Action {
     Step(i32),
     /// The video is HDR and the display is too: reopen it (at this many seconds) in the HDR window.
     SwitchHdr(f64),
+    /// Find subtitles online for this video.
+    FindSubs,
+    /// Download and load this result of the subtitle search.
+    PickSub(usize),
+    CloseFind,
 }
 
 pub struct Player {
@@ -282,6 +287,10 @@ pub struct Player {
     /// Seconds actually played of this video, and where this session started in it (for delete after watching).
     played: f64,
     session_start: f64,
+    /// Set by the app: whether subtitle search is available, and the search panel's state.
+    pub can_find: bool,
+    pub find: Option<crate::subs::FindState>,
+    want: Option<Action>,
 }
 
 impl Player {
@@ -363,6 +372,9 @@ impl Player {
             lang_pick: None,
             played: 0.0,
             session_start: start.max(0.0),
+            can_find: false,
+            find: None,
+            want: None,
         })
     }
 
@@ -558,6 +570,16 @@ impl Player {
         self.refresh_tracks();
     }
 
+    /// Adds a subtitle file and shows it (a subtitle found online).
+    pub fn add_sub(&mut self, path: &str, title: &str, lang: &str) {
+        let mut args = vec!["sub-add", path, "select", title];
+        if !lang.is_empty() {
+            args.push(lang);
+        }
+        let _ = self.api.command(self.h, &args);
+        self.refresh_tracks();
+    }
+
     /// The language the user just picked by hand (subtitles off is "no"), for remembering it for the show.
     pub fn take_lang_pick(&mut self) -> Option<(Kind, String)> {
         self.lang_pick.take()
@@ -717,6 +739,7 @@ impl Player {
                 || !self.loaded
                 || over_bars
                 || self.last_active.elapsed() < Duration::from_secs(3)
+                || self.find.as_ref().map(|f| f.open).unwrap_or(false)
                 || egui::Popup::is_any_open(&ctx);
             if !controls {
                 ctx.set_cursor_icon(egui::CursorIcon::None);
@@ -751,6 +774,41 @@ impl Player {
                 painter.rect_filled(bottom, 0.0, egui::Color32::from_black_alpha(170));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(bottom.shrink2(egui::vec2(16.0, 10.0))), |ui| {
                     self.controls_ui(ui, &ctx);
+                });
+            }
+
+            if let Some(f) = self.find.clone().filter(|f| f.open) {
+                let rows = f.results.len().min(12);
+                let h = 86.0 + rows as f32 * 26.0;
+                let r = egui::Rect::from_min_size(egui::pos2(rect.left() + 16.0, rect.bottom() - 112.0 - h), egui::vec2(620.0_f32.min(rect.width() - 32.0), h));
+                painter.rect_filled(r, 8.0, INK.gamma_multiply(0.95));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(r.shrink(14.0)), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Find subtitles").color(AMBER).strong().size(15.0));
+                        if f.busy {
+                            ui.spinner();
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Close").clicked() {
+                                self.want = Some(Action::CloseFind);
+                            }
+                        });
+                    });
+                    if !f.note.is_empty() {
+                        ui.label(egui::RichText::new(f.note.clone()).color(MUTED).size(12.0));
+                    } else if f.busy && f.results.is_empty() {
+                        ui.label(egui::RichText::new("Searching...").color(MUTED).size(12.0));
+                    }
+                    egui::ScrollArea::vertical().max_height(rows as f32 * 26.0 + 4.0).show(ui, |ui| {
+                        for (i, x) in f.results.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                if ui.add_enabled(!f.busy, egui::Button::new("Use")).clicked() {
+                                    self.want = Some(Action::PickSub(i));
+                                }
+                                ui.label(egui::RichText::new(x.label()).color(if x.exact { AMBER } else { PAPER }).size(13.0));
+                            });
+                        }
+                    });
                 });
             }
 
@@ -794,6 +852,11 @@ impl Player {
         if matches!(action, Action::None) {
             if let Some(p) = self.want_hdr.take() {
                 action = Action::SwitchHdr(p);
+            }
+        }
+        if matches!(action, Action::None) {
+            if let Some(a) = self.want.take() {
+                action = a;
             }
         }
         if matches!(action, Action::None) && self.want_step != 0 {
@@ -896,6 +959,10 @@ impl Player {
                     }
                 }
             });
+
+            if self.can_find && ui.button("Find").on_hover_text("Find subtitles online").clicked() {
+                self.want = Some(Action::FindSubs);
+            }
 
             ui.label(egui::RichText::new("Size").color(MUTED));
             if ui.button("A-").on_hover_text("Smaller subtitles ([)").clicked() {

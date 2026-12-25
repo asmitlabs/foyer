@@ -418,6 +418,10 @@ pub enum HdrMsg {
     Escape,
     /// The user picked an audio or subtitle track: the languages playing now (subtitles off is "no").
     Picked(String, String),
+    /// Find subtitles online; pick result n; close the search.
+    Find,
+    FindPick(usize),
+    FindClose,
 }
 
 #[derive(Default)]
@@ -433,8 +437,9 @@ struct Shared {
     /// Seconds actually played of the current video, and where it started (for delete after watching).
     played: f64,
     file_start: f64,
-    /// Properties the app wants set; the worker applies them (the mpv handle belongs to it).
+    /// Properties the app wants set and commands it wants run; the worker applies them (the mpv handle belongs to it).
     sets: Vec<(String, String)>,
+    cmds: Vec<Vec<String>>,
 }
 
 pub struct HdrPlayer {
@@ -566,6 +571,11 @@ impl HdrPlayer {
         }
     }
 
+    /// Playlist index of the video playing now.
+    pub fn index(&self) -> usize {
+        self.shared.lock().map(|s| s.index.max(0) as usize).unwrap_or(0)
+    }
+
     /// The videos that played to the end since the last call: (playlist index, really watched, not skipped through).
     pub fn take_finished(&self) -> Vec<(usize, bool)> {
         self.shared.lock().map(|mut s| s.finished.drain(..).filter(|i| i.0 >= 0).map(|(i, w)| (i as usize, w)).collect()).unwrap_or_default()
@@ -580,6 +590,13 @@ impl HdrPlayer {
     pub fn set(&self, name: &str, value: &str) {
         if let Ok(mut s) = self.shared.lock() {
             s.sets.push((name.to_string(), value.to_string()));
+        }
+    }
+
+    /// Runs an mpv command from the app's thread (shortly after, on the worker).
+    pub fn command(&self, args: &[&str]) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.cmds.push(args.iter().map(|a| a.to_string()).collect());
         }
     }
 
@@ -663,6 +680,9 @@ fn run(api: &'static Api, h: Handle, tx: Sender<HdrMsg>, ctx: egui::Context, sto
                         let m = match words.first().map(|w| w.as_str()) {
                             Some("foyer-fullscreen") => Some(HdrMsg::ToggleFullscreen),
                             Some("foyer-escape") => Some(HdrMsg::Escape),
+                            Some("foyer-find") => Some(HdrMsg::Find),
+                            Some("foyer-find-close") => Some(HdrMsg::FindClose),
+                            Some("foyer-find-pick") => words.get(1).and_then(|n| n.parse().ok()).map(HdrMsg::FindPick),
                             Some("foyer-picked") => {
                                 let a = api.get_string(h, "current-tracks/audio/lang").unwrap_or_default();
                                 let s = if api.get_string(h, "current-tracks/sub/id").is_none() { "no".to_string() } else { api.get_string(h, "current-tracks/sub/lang").unwrap_or_default() };
@@ -715,6 +735,11 @@ fn run(api: &'static Api, h: Handle, tx: Sender<HdrMsg>, ctx: egui::Context, sto
         let sets: Vec<(String, String)> = shared.lock().map(|mut s| s.sets.drain(..).collect()).unwrap_or_default();
         for (k, v) in sets {
             api.set(h, &k, &v);
+        }
+        let cmds: Vec<Vec<String>> = shared.lock().map(|mut s| s.cmds.drain(..).collect()).unwrap_or_default();
+        for c in cmds {
+            let refs: Vec<&str> = c.iter().map(|s| s.as_str()).collect();
+            let _ = api.command(h, &refs);
         }
         if last_poll.elapsed() >= Duration::from_millis(400) {
             last_poll = Instant::now();

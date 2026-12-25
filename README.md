@@ -22,7 +22,7 @@ Use Google Drive's own **Share** button on a folder and add a friend's Google ac
 - Foyer signs in with Google (OAuth, PKCE) and reads Drive with the read-only permission. It never writes, uploads or deletes.
 - A small server on `127.0.0.1` gives the player a normal URL and adds your Google login to each request, so seeking works and quality is untouched. It only answers requests that carry a secret random path, so web pages cannot use it.
 - Sign-in tokens are kept in Windows Credential Manager. Settings are in `%APPDATA%\foyer\config.json`.
-- Nothing goes through any server of ours.
+- Nothing goes through any server of ours. Find subtitles asks OpenSubtitles (and SubDL as the fallback) only when you use it.
 
 ## Limits
 
