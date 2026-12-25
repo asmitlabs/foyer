@@ -47,7 +47,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -92,8 +99,11 @@ fun FoyerTheme(content: @Composable () -> Unit) {
 
 @Composable
 fun FoyerApp(vm: Vm, onSignIn: () -> Unit) {
+    val ctx = LocalContext.current
+    // TVs can crop the picture's edges, so keep the library inside the safe area there.
+    val safe = if (remember { isTv(ctx) }) Modifier.padding(horizontal = 48.dp, vertical = 27.dp) else Modifier
     FoyerTheme {
-        Surface(Modifier.fillMaxSize(), color = Ink) {
+        Surface(Modifier.fillMaxSize().then(safe), color = Ink) {
             when (vm.stage) {
                 Stage.SignedOut -> SignInScreen(vm, onSignIn)
                 Stage.Ready -> if (vm.showDownloads) DownloadsScreen(vm) else LibraryScreen(vm)
@@ -133,7 +143,7 @@ fun SignInScreen(vm: Vm, onSignIn: () -> Unit) {
             Button(
                 onClick = onSignIn,
                 colors = ButtonDefaults.buttonColors(containerColor = Amber, contentColor = Ink),
-                modifier = Modifier.fillMaxWidth().height(50.dp),
+                modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth().height(50.dp).focusRing(),
             ) { Text("Sign in with Google", fontWeight = FontWeight.Bold, fontSize = 16.sp) }
             Spacer(Modifier.height(10.dp))
             Text("Foyer only reads your Drive. It never changes or uploads anything.", color = Dim, fontSize = 12.sp, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
@@ -157,6 +167,8 @@ fun LibraryScreen(vm: Vm) {
     val generic = rows.count { it.isDir && MetaTools.isGeneric(it.name) }
     val grid = vm.posters && vm.hasTmdb && !at_home && !episodeFolder && !inShow && generic * 2 < maxOf(rows.size, 1)
     val shown = if (grid) rows.filter { it.isDir || it.isVideo } else rows
+    // Tablets and TVs: bigger posters, and the list in columns instead of one stretched row.
+    val wide = LocalConfiguration.current.screenWidthDp >= 840
 
     LaunchedEffect(rows, grid) {
         if (grid) rows.filter { it.isDir || it.isVideo }.forEach { vm.want(it) }
@@ -166,7 +178,7 @@ fun LibraryScreen(vm: Vm) {
         // Top bar
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             if (!at_home) {
-                TextButton(onClick = { vm.up() }) { Text("Back", color = Amber) }
+                TextButton(modifier = Modifier.focusRing(), onClick = { vm.up() }) { Text("Back", color = Amber) }
             }
             Column(Modifier.weight(1f).padding(horizontal = 4.dp)) {
                 Text(
@@ -176,9 +188,9 @@ fun LibraryScreen(vm: Vm) {
                 if (at_home && Auth.email.isNotEmpty()) Text(Auth.email, color = Muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             if (vm.loading) CircularProgressIndicator(Modifier.size(20.dp), color = Amber, strokeWidth = 2.dp)
-            TextButton(onClick = { vm.load() }) { Text("Refresh", color = Muted) }
+            TextButton(modifier = Modifier.focusRing(), onClick = { vm.load() }) { Text("Refresh", color = Muted) }
             val active = Downloads.list.count { it.owner == Auth.email && it.status.pending }
-            TextButton(onClick = { vm.showDownloads = true }) { Text(if (active > 0) "Downloads ($active)" else "Downloads", color = if (active > 0) Amber else Muted) }
+            TextButton(modifier = Modifier.focusRing(), onClick = { vm.showDownloads = true }) { Text(if (active > 0) "Downloads ($active)" else "Downloads", color = if (active > 0) Amber else Muted) }
             Menu(vm)
         }
 
@@ -195,7 +207,7 @@ fun LibraryScreen(vm: Vm) {
         Box(Modifier.weight(1f)) {
             if (grid) {
                 LazyVerticalGrid(
-                    columns = GridCells.Adaptive(118.dp),
+                    columns = GridCells.Adaptive(if (wide) 150.dp else 118.dp),
                     contentPadding = androidx.compose.foundation.layout.PaddingValues(12.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -203,7 +215,10 @@ fun LibraryScreen(vm: Vm) {
                     items(shown, key = { it.id }) { it -> Card(vm, it) }
                 }
             } else {
-                LazyColumn(contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 4.dp)) {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 360.dp),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 4.dp),
+                ) {
                     if (at_home) items(vm.continueWatching, key = { "cw:" + it.id }) { r -> ContinueRow(vm, r) }
                     items(shown, key = { it.id }) { it -> ListRow(vm, it, at_home) }
                 }
@@ -233,7 +248,7 @@ fun LibraryScreen(vm: Vm) {
 private fun Menu(vm: Vm) {
     var open by remember { mutableStateOf(false) }
     Box {
-        TextButton(onClick = { open = true }) { Text("More", color = Muted) }
+        TextButton(modifier = Modifier.focusRing(), onClick = { open = true }) { Text("More", color = Muted) }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             if (vm.hasTmdb) {
                 DropdownMenuItem(
@@ -308,7 +323,7 @@ private fun Card(vm: Vm, it: Item) {
     val meta = vm.metas[MetaTools.key(g)]
     val title = meta?.let { m -> if (m.year.isNotEmpty()) "${m.title} (${m.year})" else m.title } ?: g.title.ifEmpty { it.name }
     Column(
-        Modifier.clip(RoundedCornerShape(10.dp)).background(Raised)
+        Modifier.focusRing(RoundedCornerShape(10.dp)).menuKey { menu = true }.clip(RoundedCornerShape(10.dp)).background(Raised)
             .combinedClickable(onClick = { if (it.isDir) vm.open(it) else vm.play(it) }, onLongClick = { menu = true }),
     ) {
         Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f), contentAlignment = Alignment.Center) {
@@ -328,7 +343,7 @@ private fun ListRow(vm: Vm, it: Item, atHome: Boolean) {
     var menu by remember { mutableStateOf(false) }
     Box {
         androidx.compose.foundation.layout.Row(
-            Modifier.fillMaxWidth()
+            Modifier.fillMaxWidth().focusRing().menuKey { menu = true }
                 .combinedClickable(onClick = { if (it.isDir) vm.open(it) else if (it.isVideo) vm.play(it) }, onLongClick = { menu = true })
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -350,7 +365,7 @@ private fun ContinueRow(vm: Vm, r: Resume) {
     var menu by remember { mutableStateOf(false) }
     Box {
         Row(
-            Modifier.fillMaxWidth()
+            Modifier.fillMaxWidth().focusRing().menuKey { menu = true }
                 .combinedClickable(onClick = { vm.playResume(r) }, onLongClick = { menu = true })
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -365,6 +380,16 @@ private fun ContinueRow(vm: Vm, r: Resume) {
             DropdownMenuItem(text = { Text("Resume") }, onClick = { menu = false; vm.playResume(r) })
             DropdownMenuItem(text = { Text("Remove from Continue watching") }, onClick = { menu = false; vm.forget(r) })
         }
+    }
+}
+
+/** The remote's Menu key opens an item's menu, for remotes that can't long-press. */
+private fun Modifier.menuKey(open: () -> Unit): Modifier = onPreviewKeyEvent { e ->
+    if (e.key == Key.Menu && e.type == KeyEventType.KeyUp) {
+        open()
+        true
+    } else {
+        false
     }
 }
 
@@ -391,11 +416,11 @@ private fun OsSignInDialog(vm: Vm) {
             }
         },
         confirmButton = {
-            TextButton(onClick = { vm.osSignIn(user, pass) }, enabled = !vm.osBusy && user.isNotBlank() && pass.isNotEmpty()) {
+            TextButton(onClick = { vm.osSignIn(user, pass) }, enabled = !vm.osBusy && user.isNotBlank() && pass.isNotEmpty(), modifier = Modifier.focusRing()) {
                 Text(if (vm.osBusy) "Signing in..." else "Sign in", color = Amber)
             }
         },
-        dismissButton = { TextButton(onClick = { vm.askOsSignIn = false }, enabled = !vm.osBusy) { Text("Cancel", color = Muted) } },
+        dismissButton = { TextButton(onClick = { vm.askOsSignIn = false }, enabled = !vm.osBusy, modifier = Modifier.focusRing()) { Text("Cancel", color = Muted) } },
     )
 }
 

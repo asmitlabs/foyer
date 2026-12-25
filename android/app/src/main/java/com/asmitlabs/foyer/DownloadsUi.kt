@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Switch
@@ -43,7 +44,7 @@ fun DownloadsScreen(vm: Vm) {
 
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = { vm.showDownloads = false }) { Text("Back", color = Amber) }
+            TextButton(modifier = Modifier.focusRing(), onClick = { vm.showDownloads = false }) { Text("Back", color = Amber) }
             Text("Downloads", fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f).padding(horizontal = 4.dp))
         }
 
@@ -61,6 +62,7 @@ fun DownloadsScreen(vm: Vm) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Download over Wi-Fi only", fontSize = 14.sp, modifier = Modifier.weight(1f))
             Switch(
+                modifier = Modifier.focusRing(RoundedCornerShape(16.dp)),
                 checked = vm.wifiOnly, onCheckedChange = { vm.useWifiOnly(it) },
                 colors = SwitchDefaults.colors(checkedThumbColor = Ink, checkedTrackColor = Amber),
             )
@@ -68,13 +70,13 @@ fun DownloadsScreen(vm: Vm) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("After watching", fontSize = 14.sp, modifier = Modifier.weight(1f))
             AfterWatch.entries.forEach { a ->
-                TextButton(onClick = { vm.useAfterWatch(a) }) {
+                TextButton(modifier = Modifier.focusRing(), onClick = { vm.useAfterWatch(a) }) {
                     Text(a.label, color = if (vm.afterWatch == a) Amber else Muted, fontWeight = if (vm.afterWatch == a) FontWeight.Bold else FontWeight.Normal)
                 }
             }
         }
         if (watched.isNotEmpty()) {
-            TextButton(onClick = { vm.deleteAsk = watched }, modifier = Modifier.padding(horizontal = 8.dp)) {
+            TextButton(onClick = { vm.deleteAsk = watched }, modifier = Modifier.padding(horizontal = 8.dp).focusRing()) {
                 Text("Delete ${watched.size} watched (${humanBytes(watched.sumOf { it.size })})", color = Amber)
             }
         }
@@ -97,7 +99,7 @@ private fun DownloadRow(vm: Vm, d: Dl) {
     val missing = Downloads.missing(d)
     val playable = d.status == DlStatus.Done && !missing
     Column(
-        Modifier.fillMaxWidth().clickable(enabled = playable) { vm.playDownload(d) }.padding(horizontal = 16.dp, vertical = 10.dp),
+        Modifier.fillMaxWidth().focusRing().clickable(enabled = playable) { vm.playDownload(d) }.padding(horizontal = 16.dp, vertical = 10.dp),
     ) {
         Text(d.name, fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
         val pct = progressPercent(d.bytes, d.size)
@@ -116,21 +118,21 @@ private fun DownloadRow(vm: Vm, d: Dl) {
         }
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             when {
-                missing -> TextButton(onClick = {
+                missing -> TextButton(modifier = Modifier.focusRing(), onClick = {
                     Downloads.delete(d.id)
                     vm.askDownload(Item(d.id, d.name, "video/*", d.size, ""), d.folder)
                 }) { Text("Download again", color = Amber) }
                 d.status == DlStatus.Done -> {
-                    TextButton(onClick = { vm.playDownload(d) }) { Text("Play", color = Amber) }
-                    TextButton(onClick = { vm.deleteAsk = listOf(d) }) { Text("Delete", color = Muted) }
+                    TextButton(modifier = Modifier.focusRing(), onClick = { vm.playDownload(d) }) { Text("Play", color = Amber) }
+                    TextButton(modifier = Modifier.focusRing(), onClick = { vm.deleteAsk = listOf(d) }) { Text("Delete", color = Muted) }
                 }
                 d.status.pending -> {
-                    TextButton(onClick = { Downloads.pause(d.id) }) { Text("Pause", color = Amber) }
-                    TextButton(onClick = { vm.deleteAsk = listOf(d) }) { Text("Cancel", color = Muted) }
+                    TextButton(modifier = Modifier.focusRing(), onClick = { Downloads.pause(d.id) }) { Text("Pause", color = Amber) }
+                    TextButton(modifier = Modifier.focusRing(), onClick = { vm.deleteAsk = listOf(d) }) { Text("Cancel", color = Muted) }
                 }
                 else -> {
-                    TextButton(onClick = { Downloads.resume(ctx, d.id) }) { Text(if (d.status == DlStatus.Failed) "Retry" else "Resume", color = Amber) }
-                    TextButton(onClick = { vm.deleteAsk = listOf(d) }) { Text("Cancel", color = Muted) }
+                    TextButton(modifier = Modifier.focusRing(), onClick = { Downloads.resume(ctx, d.id) }) { Text(if (d.status == DlStatus.Failed) "Retry" else "Resume", color = Amber) }
+                    TextButton(modifier = Modifier.focusRing(), onClick = { vm.deleteAsk = listOf(d) }) { Text("Cancel", color = Muted) }
                 }
             }
         }
@@ -160,8 +162,8 @@ fun DownloadDialogs(vm: Vm) {
                         "Frees ${humanBytes(bytes).ifEmpty { "0 B" }} on this phone. It stays in your Drive, so you can download it again.",
                 )
             },
-            confirmButton = { TextButton(onClick = { vm.confirmDelete() }) { Text(if (done.isEmpty()) "Cancel download" else "Delete", color = Warn) } },
-            dismissButton = { TextButton(onClick = { vm.deleteAsk = emptyList() }) { Text("Keep", color = Muted) } },
+            confirmButton = { TextButton(modifier = Modifier.focusRing(), onClick = { vm.confirmDelete() }) { Text(if (done.isEmpty()) "Cancel download" else "Delete", color = Warn) } },
+            dismissButton = { TextButton(modifier = Modifier.focusRing(), onClick = { vm.deleteAsk = emptyList() }) { Text("Keep", color = Muted) } },
         )
     }
 
@@ -179,9 +181,9 @@ fun DownloadDialogs(vm: Vm) {
             },
             confirmButton = {
                 Column(horizontalAlignment = Alignment.End) {
-                    TextButton(onClick = { vm.signOut(deleteDownloads = true) }) { Text("Delete downloads and sign out", color = Warn) }
-                    TextButton(onClick = { vm.signOut(deleteDownloads = false) }) { Text("Keep downloads and sign out", color = Amber) }
-                    TextButton(onClick = { vm.askSignOut = false }) { Text("Cancel", color = Muted) }
+                    TextButton(modifier = Modifier.focusRing(), onClick = { vm.signOut(deleteDownloads = true) }) { Text("Delete downloads and sign out", color = Warn) }
+                    TextButton(modifier = Modifier.focusRing(), onClick = { vm.signOut(deleteDownloads = false) }) { Text("Keep downloads and sign out", color = Amber) }
+                    TextButton(modifier = Modifier.focusRing(), onClick = { vm.askSignOut = false }) { Text("Cancel", color = Muted) }
                 }
             },
         )
@@ -196,7 +198,7 @@ private fun PlanDialog(vm: Vm, p: DlPlan) {
             onDismissRequest = dismiss,
             title = { Text("Nothing new to download") },
             text = { Text(if (p.skipped > 0) "The ${p.skipped} video${if (p.skipped == 1) " here is" else "s here are"} already downloaded or downloading." else "There are no videos directly in this folder.") },
-            confirmButton = { TextButton(onClick = dismiss) { Text("OK", color = Amber) } },
+            confirmButton = { TextButton(modifier = Modifier.focusRing(), onClick = dismiss) { Text("OK", color = Amber) } },
         )
         return
     }
@@ -220,8 +222,8 @@ private fun PlanDialog(vm: Vm, p: DlPlan) {
                         "Free on this phone: ${humanBytes(p.free)}, about ${humanBytes(maxOf(p.free - p.bytes, 0L)).ifEmpty { "0 B" }} after." + extra,
                 )
             },
-            confirmButton = { TextButton(onClick = { vm.confirmDownload(p.items) }) { Text("Download", color = Amber) } },
-            dismissButton = { TextButton(onClick = dismiss) { Text("Cancel", color = Muted) } },
+            confirmButton = { TextButton(modifier = Modifier.focusRing(), onClick = { vm.confirmDownload(p.items) }) { Text("Download", color = Amber) } },
+            dismissButton = { TextButton(modifier = Modifier.focusRing(), onClick = dismiss) { Text("Cancel", color = Muted) } },
         )
     } else {
         val some = p.firstThatFit()
@@ -238,12 +240,12 @@ private fun PlanDialog(vm: Vm, p: DlPlan) {
             },
             confirmButton = {
                 if (some.isNotEmpty()) {
-                    TextButton(onClick = { vm.confirmDownload(some) }) { Text("Download the first ${some.size}", color = Amber) }
+                    TextButton(modifier = Modifier.focusRing(), onClick = { vm.confirmDownload(some) }) { Text("Download the first ${some.size}", color = Amber) }
                 } else {
-                    TextButton(onClick = dismiss) { Text("OK", color = Amber) }
+                    TextButton(modifier = Modifier.focusRing(), onClick = dismiss) { Text("OK", color = Amber) }
                 }
             },
-            dismissButton = { if (some.isNotEmpty()) TextButton(onClick = dismiss) { Text("Cancel", color = Muted) } },
+            dismissButton = { if (some.isNotEmpty()) TextButton(modifier = Modifier.focusRing(), onClick = dismiss) { Text("Cancel", color = Muted) } },
         )
     }
 }

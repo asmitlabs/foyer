@@ -18,6 +18,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Rational
+import android.view.KeyEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
@@ -62,6 +63,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.focusable
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -689,6 +699,21 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         runCatching { enterPictureInPictureMode(pipParams()) }
     }
 
+    /** Media keys on a TV remote, headset or keyboard. D-pad keys are handled by the controls themselves. */
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        val m = live() ?: return super.onKeyDown(keyCode, event)
+        when (keyCode) {
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_SPACE -> togglePause()
+            KeyEvent.KEYCODE_MEDIA_PLAY -> controls.play()
+            KeyEvent.KEYCODE_MEDIA_PAUSE -> m.setPropertyBoolean("pause", true)
+            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> seekBy(30.0)
+            KeyEvent.KEYCODE_MEDIA_REWIND -> seekBy(-30.0)
+            KeyEvent.KEYCODE_MEDIA_STOP -> finish()
+            else -> return super.onKeyDown(keyCode, event)
+        }
+        return true
+    }
+
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         // Before Android 12 there is no auto-enter, so go into PiP when the user leaves with a video playing.
@@ -1039,6 +1064,14 @@ private fun PlayerScreen(
     var locked by remember { mutableStateOf(false) }
     var lockHint by remember { mutableStateOf(false) }
     var landscape by remember { mutableStateOf(true) }
+    val tv = remember { isTv(activity) }
+    // Focus is only moved for the user once they use a remote or keyboard, so touch screens never show focus rings.
+    var keys by remember { mutableStateOf(tv) }
+    val keyFocus = remember { FocusRequester() }
+    val playFocus = remember { FocusRequester() }
+    val unlockFocus = remember { FocusRequester() }
+    val upNextFocus = remember { FocusRequester() }
+    val keepFocus = remember { FocusRequester() }
 
     fun poke() { bump++ }
 
@@ -1079,13 +1112,35 @@ private fun PlayerScreen(
         }
     }
 
+    // Remote focus: the picture takes the keys while the controls are hidden; Play gets focus when they appear.
+    LaunchedEffect(show, locked, panel, keys) {
+        if (!keys || panel != Panel.None) return@LaunchedEffect
+        runCatching { if (show && !locked) playFocus.requestFocus() else keyFocus.requestFocus() }
+    }
+    LaunchedEffect(lockHint, keys) {
+        if (keys && lockHint) runCatching { unlockFocus.requestFocus() }
+    }
+    LaunchedEffect(state.upNext, keys) {
+        if (keys && state.upNext.isNotEmpty()) runCatching { upNextFocus.requestFocus() }
+    }
+    LaunchedEffect(state.askDelete, keys) {
+        if (keys && state.askDelete.isNotEmpty()) runCatching { keepFocus.requestFocus() }
+    }
     LaunchedEffect(state.subLoaded) { if (panel == Panel.SubFind) panel = Panel.None }
 
     BackHandler(enabled = panel != Panel.None) { panel = Panel.None }
     // Locked means locked: Back shows the Unlock button instead of leaving the player.
     BackHandler(enabled = locked) { lockHint = true }
 
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    Box(
+        Modifier.fillMaxSize().background(Color.Black).onPreviewKeyEvent { e ->
+            // A remote or keyboard key turns on focus rings and keeps the controls up a little longer.
+            // Volume keys don't count: phones send those too.
+            if (e.key in NAV_KEYS) keys = true
+            poke()
+            false
+        },
+    ) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { c -> SurfaceView(c).also { it.holder.addCallback(surfaceCallback) } },
@@ -1095,6 +1150,21 @@ private fun PlayerScreen(
         // Gesture layer: tap toggles controls, double tap seeks, vertical drag changes brightness (left) or volume (right).
         if (!state.inPip) Box(
             Modifier.fillMaxSize()
+                .focusRequester(keyFocus)
+                .onKeyEvent { e ->
+                    if (e.type != KeyEventType.KeyDown) return@onKeyEvent false
+                    if (locked) {
+                        lockHint = true
+                        return@onKeyEvent true
+                    }
+                    when (e.key) {
+                        Key.DirectionLeft -> { onSeekBy(-10.0); flash = "-10 s"; true }
+                        Key.DirectionRight -> { onSeekBy(10.0); flash = "+10 s"; true }
+                        Key.DirectionCenter, Key.Enter, Key.NumPadEnter, Key.DirectionUp, Key.DirectionDown -> { show = true; poke(); true }
+                        else -> false
+                    }
+                }
+                .focusable()
                 .pointerInput(locked) {
                     if (locked) {
                         detectTapGestures(onTap = { lockHint = true }, onDoubleTap = { lockHint = true }, onLongPress = { lockHint = true })
@@ -1145,8 +1215,8 @@ private fun PlayerScreen(
             ) {
                 Text(state.error, color = Paper, fontSize = 14.sp, textAlign = TextAlign.Center)
                 Spacer(Modifier.height(14.dp))
-                Button(onClick = onExternal, colors = ButtonDefaults.buttonColors(containerColor = Amber, contentColor = Ink)) { Text("Open in another app") }
-                TextButton(onClick = onClose) { Text("Close", color = Muted) }
+                Button(modifier = Modifier.focusRing(), onClick = onExternal, colors = ButtonDefaults.buttonColors(containerColor = Amber, contentColor = Ink)) { Text("Open in another app") }
+                TextButton(modifier = Modifier.focusRing(), onClick = onClose) { Text("Close", color = Muted) }
             }
         }
 
@@ -1156,7 +1226,7 @@ private fun PlayerScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text("Screen locked", color = Muted, fontSize = 13.sp)
-                TextButton(onClick = { unlock() }) { Text("Unlock", color = Amber, fontWeight = FontWeight.Bold) }
+                TextButton(modifier = Modifier.focusRequester(unlockFocus).focusRing(), onClick = { unlock() }) { Text("Unlock", color = Amber, fontWeight = FontWeight.Bold) }
             }
         }
 
@@ -1166,15 +1236,15 @@ private fun PlayerScreen(
                 Modifier.align(Alignment.TopCenter).fillMaxWidth().background(Color(0x99000000)).padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TextButton(onClick = onClose) { Text("Back", color = Amber) }
+                TextButton(modifier = Modifier.focusRing(), onClick = onClose) { Text("Back", color = Amber) }
                 Text(state.title, color = Paper, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(horizontal = 6.dp))
-                TextButton(onClick = {
+                if (!tv) TextButton(modifier = Modifier.focusRing(), onClick = {
                     landscape = !landscape
                     locked = false
                     activity.requestedOrientation = if (landscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                     poke()
                 }) { Text("Rotate", color = Muted) }
-                TextButton(onClick = {
+                if (!tv) TextButton(modifier = Modifier.focusRing(), onClick = {
                     // Lock the screen: hide the controls, ignore every gesture and keep the current rotation.
                     locked = true
                     lockHint = true
@@ -1182,23 +1252,23 @@ private fun PlayerScreen(
                     panel = Panel.None
                     activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
                 }) { Text("Lock", color = Muted) }
-                if (canPip) TextButton(onClick = onPip) { Text("PiP", color = Muted) }
+                if (canPip && !tv) TextButton(modifier = Modifier.focusRing(), onClick = onPip) { Text("PiP", color = Muted) }
                 if (state.hdr != HdrKind.Sdr) {
                     Text(
                         state.hdr.label, color = Ink, fontSize = 11.sp, fontWeight = FontWeight.Bold,
                         modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(Amber).padding(horizontal = 6.dp, vertical = 2.dp),
                     )
                 }
-                TextButton(onClick = { onInfo(); panel = Panel.Info; poke() }) { Text("Info", color = Muted) }
-                TextButton(onClick = { panel = Panel.Audio; poke() }) { Text("Audio", color = Muted) }
-                TextButton(onClick = { panel = Panel.Subs; poke() }) { Text("Subtitles", color = Muted) }
-                TextButton(onClick = { panel = Panel.Speed; poke() }) { Text(speedLabel(state.speed), color = if (state.speed == 1.0) Muted else Amber) }
+                TextButton(modifier = Modifier.focusRing(), onClick = { onInfo(); panel = Panel.Info; poke() }) { Text("Info", color = Muted) }
+                TextButton(modifier = Modifier.focusRing(), onClick = { panel = Panel.Audio; poke() }) { Text("Audio", color = Muted) }
+                TextButton(modifier = Modifier.focusRing(), onClick = { panel = Panel.Subs; poke() }) { Text("Subtitles", color = Muted) }
+                TextButton(modifier = Modifier.focusRing(), onClick = { panel = Panel.Speed; poke() }) { Text(speedLabel(state.speed), color = if (state.speed == 1.0) Muted else Amber) }
             }
 
             // Centre transport
             Row(Modifier.align(Alignment.Center), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(18.dp)) {
                 RoundBtn("-10") { onSeekBy(-10.0); poke() }
-                RoundBtn(if (state.paused) "Play" else "Pause", big = true) { onTogglePause(); poke() }
+                RoundBtn(if (state.paused) "Play" else "Pause", big = true, modifier = Modifier.focusRequester(playFocus)) { onTogglePause(); poke() }
                 RoundBtn("+10") { onSeekBy(10.0); poke() }
             }
 
@@ -1229,11 +1299,11 @@ private fun PlayerScreen(
                 Text(state.upNext, color = Paper, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Button(onClick = { onUpNext(1) }, colors = ButtonDefaults.buttonColors(containerColor = Amber, contentColor = Ink)) { Text("Play now") }
-                    TextButton(onClick = { onUpNext(0) }) { Text("Cancel", color = Muted) }
+                    Button(modifier = Modifier.focusRequester(upNextFocus).focusRing(), onClick = { onUpNext(1) }, colors = ButtonDefaults.buttonColors(containerColor = Amber, contentColor = Ink)) { Text("Play now") }
+                    TextButton(modifier = Modifier.focusRing(), onClick = { onUpNext(0) }) { Text("Cancel", color = Muted) }
                 }
                 if (state.upNextDelete.isNotEmpty()) {
-                    TextButton(onClick = { onUpNext(2) }) { Text("Delete this download (${state.upNextDelete}) and play next", color = Amber) }
+                    TextButton(modifier = Modifier.focusRing(), onClick = { onUpNext(2) }) { Text("Delete this download (${state.upNextDelete}) and play next", color = Amber) }
                 }
             }
         }
@@ -1247,8 +1317,8 @@ private fun PlayerScreen(
                 Text("It stays in your Drive.", color = Muted, fontSize = 12.sp)
                 Spacer(Modifier.height(14.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(onClick = { onAnswerDelete(true) }, colors = ButtonDefaults.buttonColors(containerColor = Amber, contentColor = Ink)) { Text("Delete") }
-                    TextButton(onClick = { onAnswerDelete(false) }) { Text("Keep", color = Muted) }
+                    Button(modifier = Modifier.focusRing(), onClick = { onAnswerDelete(true) }, colors = ButtonDefaults.buttonColors(containerColor = Amber, contentColor = Ink)) { Text("Delete") }
+                    TextButton(modifier = Modifier.focusRequester(keepFocus).focusRing(), onClick = { onAnswerDelete(false) }) { Text("Keep", color = Muted) }
                 }
             }
         }
@@ -1257,7 +1327,7 @@ private fun PlayerScreen(
             Panel.None -> {}
             Panel.Audio -> {
                 val list = state.tracks.filter { it.kind == TrackKind.Audio }
-                PickerPanel("Audio", list.map { trackLabel(it) to it.selected }, "No other audio tracks", { panel = Panel.None }) { i ->
+                PickerPanel("Audio", list.map { trackLabel(it) to it.selected }, "No other audio tracks", { panel = Panel.None }, autoFocus = keys) { i ->
                     onPickAudio(list[i].id); panel = Panel.None
                 }
             }
@@ -1266,7 +1336,7 @@ private fun PlayerScreen(
                 val canFind = SubSearch.available
                 val actions = listOfNotNull("Text size: ${subScaleLabel(state.subScale)}", "Find subtitles online".takeIf { canFind })
                 val rows = actions.map { it to false } + listOf("Off" to list.none { it.selected }) + list.map { trackLabel(it) to it.selected }
-                PickerPanel("Subtitles", rows, "", { panel = Panel.None }) { i ->
+                PickerPanel("Subtitles", rows, "", { panel = Panel.None }, autoFocus = keys) { i ->
                     when {
                         i == 0 -> { panel = Panel.SubSize }
                         canFind && i == 1 -> { onFindSubs(); panel = Panel.SubFind }
@@ -1277,14 +1347,14 @@ private fun PlayerScreen(
             }
             Panel.SubSize -> {
                 val rows = SUB_SCALES.map { subScaleLabel(it) to (kotlin.math.abs(it - state.subScale) < 0.001) }
-                PickerPanel("Subtitle size", rows, "", { panel = Panel.None }) { i ->
+                PickerPanel("Subtitle size", rows, "", { panel = Panel.None }, autoFocus = keys) { i ->
                     onSubScale(SUB_SCALES[i]); panel = Panel.None
                 }
             }
             Panel.Info -> InfoPanel(state.info) { panel = Panel.None }
             Panel.SubFind -> SubFindPanel(state, onRetry = onFindSubs, onPick = onPickFound) { panel = Panel.None }
             Panel.Speed -> {
-                PickerPanel("Playback speed", SPEEDS.map { speedLabel(it) to (it == state.speed) }, "", { panel = Panel.None }) { i ->
+                PickerPanel("Playback speed", SPEEDS.map { speedLabel(it) to (it == state.speed) }, "", { panel = Panel.None }, autoFocus = keys) { i ->
                     onSpeed(SPEEDS[i]); panel = Panel.None
                 }
             }
@@ -1293,18 +1363,33 @@ private fun PlayerScreen(
 }
 
 @Composable
-private fun RoundBtn(label: String, big: Boolean = false, onClick: () -> Unit) {
+private fun RoundBtn(label: String, big: Boolean = false, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val s = if (big) 72.dp else 52.dp
     Box(
-        Modifier.size(s).clip(RoundedCornerShape(50)).background(if (big) Amber else Color(0xCC262A34)).clickable(onClick = onClick),
+        modifier.size(s).focusRing(RoundedCornerShape(50)).clip(RoundedCornerShape(50)).background(if (big) Amber else Color(0xCC262A34)).clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Text(label, color = if (big) Ink else Paper, fontWeight = FontWeight.Bold, fontSize = if (big) 15.sp else 14.sp)
     }
 }
 
+private val NAV_KEYS = setOf(
+    Key.DirectionUp, Key.DirectionDown, Key.DirectionLeft, Key.DirectionRight, Key.DirectionCenter, Key.Enter, Key.NumPadEnter, Key.Tab,
+)
+
 @Composable
-private fun PickerPanel(title: String, rows: List<Pair<String, Boolean>>, empty: String, onDismiss: () -> Unit, onPick: (Int) -> Unit) {
+private fun PickerPanel(
+    title: String,
+    rows: List<Pair<String, Boolean>>,
+    empty: String,
+    onDismiss: () -> Unit,
+    autoFocus: Boolean = false,
+    onPick: (Int) -> Unit,
+) {
+    // With a remote, start on the current choice (or the first row).
+    val first = remember { FocusRequester() }
+    val start = rows.indexOfFirst { it.second }.coerceAtLeast(0)
+    LaunchedEffect(Unit) { if (autoFocus) runCatching { first.requestFocus() } }
     Box(Modifier.fillMaxSize().background(Color(0x88000000)).clickable(onClick = onDismiss), contentAlignment = Alignment.CenterEnd) {
         Column(
             Modifier.fillMaxHeight().widthIn(min = 240.dp, max = 340.dp).background(PanelC).clickable(enabled = false) {}.padding(vertical = 12.dp),
@@ -1315,7 +1400,8 @@ private fun PickerPanel(title: String, rows: List<Pair<String, Boolean>>, empty:
                 items(rows.size) { i ->
                     val (label, selected) = rows[i]
                     Row(
-                        Modifier.fillMaxWidth().clickable { onPick(i) }.padding(horizontal = 18.dp, vertical = 13.dp),
+                        Modifier.fillMaxWidth().then(if (i == start) Modifier.focusRequester(first) else Modifier)
+                            .focusRing(RoundedCornerShape(0.dp)).clickable { onPick(i) }.padding(horizontal = 18.dp, vertical = 13.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(label, color = if (selected) Amber else Paper, fontSize = 15.sp, modifier = Modifier.weight(1f))
@@ -1339,11 +1425,11 @@ private fun SubFindPanel(state: PlayerState, onRetry: () -> Unit, onPick: (SubRe
                 CircularProgressIndicator(Modifier.padding(18.dp).size(28.dp), color = Amber)
             } else if (state.subResults.isEmpty()) {
                 Text("No subtitles found for this video.", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(18.dp))
-                TextButton(onClick = onRetry, modifier = Modifier.padding(horizontal = 8.dp)) { Text("Search again", color = Amber) }
+                TextButton(onClick = onRetry, modifier = Modifier.padding(horizontal = 8.dp).focusRing()) { Text("Search again", color = Amber) }
             }
             if (!state.subBusy) LazyColumn {
                 items(state.subResults) { r ->
-                    Column(Modifier.fillMaxWidth().clickable { onPick(r) }.padding(horizontal = 18.dp, vertical = 10.dp)) {
+                    Column(Modifier.fillMaxWidth().focusRing(RoundedCornerShape(0.dp)).clickable { onPick(r) }.padding(horizontal = 18.dp, vertical = 10.dp)) {
                         val tags = listOfNotNull(
                             languageName(r.lang).ifEmpty { r.lang.uppercase() }.ifEmpty { null },
                             "matches this file".takeIf { r.exact },
@@ -1369,7 +1455,8 @@ private fun InfoPanel(rows: List<Pair<String, String>>, onDismiss: () -> Unit) {
             if (rows.isEmpty()) Text("Nothing to show yet.", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(18.dp))
             LazyColumn {
                 items(rows) { (label, value) ->
-                    Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 7.dp)) {
+                    // Focusable so a remote can scroll the list.
+                    Column(Modifier.fillMaxWidth().focusRing(RoundedCornerShape(0.dp)).focusable().padding(horizontal = 18.dp, vertical = 7.dp)) {
                         Text(label, color = Muted, fontSize = 12.sp)
                         Text(value, color = Paper, fontSize = 14.sp)
                     }
