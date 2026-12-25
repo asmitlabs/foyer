@@ -431,7 +431,6 @@ pub struct HdrPlayer {
     rx: Receiver<HdrMsg>,
     stop: Arc<AtomicBool>,
     shared: Arc<Mutex<Shared>>,
-    pub display_hdr: bool,
     /// Foyer's window when mpv draws inside it.
     parent: Option<isize>,
     child: Option<isize>,
@@ -490,8 +489,8 @@ impl HdrPlayer {
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Mutex::new(Shared { pos: start_secs, index: pos as i64, ..Default::default() }));
         let (stop2, shared2, ctx2, hv) = (stop.clone(), shared.clone(), ctx.clone(), h as usize);
-        std::thread::spawn(move || run(api, hv as Handle, tx, ctx2, stop2, shared2, start_secs));
-        Ok(HdrPlayer { rx, stop, shared, display_hdr, parent, child: None, last_volume: volume, last_sub_scale: sub_scale })
+        std::thread::spawn(move || run(api, hv as Handle, tx, ctx2, stop2, shared2, start_secs, display_hdr));
+        Ok(HdrPlayer { rx, stop, shared, parent, child: None, last_volume: volume, last_sub_scale: sub_scale })
     }
 
     /// Returns a message when something happened since the last call. Also keeps mpv's window filling Foyer's.
@@ -601,7 +600,7 @@ fn track_labels(api: &Api, h: Handle) -> (String, String) {
 }
 
 /// Worker: owns the mpv handle until it has shut down, then destroys it. Never touches egui state directly.
-fn run(api: &'static Api, h: Handle, tx: Sender<HdrMsg>, ctx: egui::Context, stop: Arc<AtomicBool>, shared: Arc<Mutex<Shared>>, start_secs: f64) {
+fn run(api: &'static Api, h: Handle, tx: Sender<HdrMsg>, ctx: egui::Context, stop: Arc<AtomicBool>, shared: Arc<Mutex<Shared>>, start_secs: f64, display_hdr: bool) {
     let mut need_seek = start_secs > 1.0;
     let mut loaded_at: Option<Instant> = None;
     let mut ever_loaded = false;
@@ -612,6 +611,8 @@ fn run(api: &'static Api, h: Handle, tx: Sender<HdrMsg>, ctx: egui::Context, sto
     let mut last_poll = Instant::now() - Duration::from_secs(1);
     let mut labels = (String::from("-"), String::from("-"));
     let mut playing: i64 = -1;
+    let mut info = crate::mediainfo::Info::default();
+    let mut info_at = Instant::now();
     let wake = |c: &egui::Context| c.request_repaint();
     loop {
         let ev = api.wait_event(h, 0.1);
@@ -708,6 +709,15 @@ fn run(api: &'static Api, h: Handle, tx: Sender<HdrMsg>, ctx: egui::Context, sto
                 api.set(h, "user-data/foyer/audio", &l.0);
                 api.set(h, "user-data/foyer/sub", &l.1);
                 labels = l;
+            }
+            if ever_loaded && info_at.elapsed() >= Duration::from_secs(1) {
+                info_at = Instant::now();
+                let i = crate::mediainfo::gather(&|k| api.get_string(h, k), true, display_hdr);
+                if i != info {
+                    api.set(h, "user-data/foyer/info", &i.text());
+                    api.set(h, "user-data/foyer/badge", &i.badge);
+                    info = i;
+                }
             }
             // The video output can fail to start (no Direct3D 11 / driver problem): mpv then plays the sound only.
             if let Some(t) = loaded_at {

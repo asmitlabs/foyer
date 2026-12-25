@@ -13,9 +13,9 @@ Foyer's SDR player draws video with libmpv's *render API* into Foyer's own OpenG
   window it does not own full screen).
 * egui cannot paint over a native child window, so the controls are `assets/player.lua`, an mpv script styled like
   Foyer's player: top bar with Back, title and HDR badge; bottom bar with the amber seek bar, Play / Pause, previous /
-  next episode, -5s / +5s, mute and volume, audio and subtitle track, subtitle size and full screen. It uses Space
+  next episode, -5s / +5s, mute and volume, audio and subtitle track, subtitle size and full screen, and the Info panel (I). It uses Space
   Grotesk. Foyer writes the script and the font to `%APPDATA%\foyer\player\` and passes what only it knows (track
-  labels, full screen state) through `user-data/foyer/*` properties; the script asks Foyer for full screen with
+  labels, full screen state, the Info rows and the HDR badge) through `user-data/foyer/*` properties; the script asks Foyer for full screen with
   `script-message foyer-fullscreen`.
 * Keys match the SDR player: Space, arrows (seek and volume), M, F or double-click, Esc, P / N and Page Up / Page Down,
   `[` and `]`, Q closes.

@@ -3,6 +3,7 @@
 mod auth;
 mod drive;
 mod hdr;
+mod mediainfo;
 mod meta;
 mod mpvlib;
 mod player;

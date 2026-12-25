@@ -258,6 +258,11 @@ pub struct Player {
     hdr_checked: bool,
     want_hdr: Option<f64>,
     resume: Option<f64>,
+    /// Info panel (I key or the Info button) and the HDR badge, refreshed every second or so.
+    info: crate::mediainfo::Info,
+    info_at: Instant,
+    show_info: bool,
+    display_hdr: bool,
 }
 
 impl Player {
@@ -331,6 +336,10 @@ impl Player {
             hdr_checked: false,
             want_hdr: None,
             resume: None,
+            info: Default::default(),
+            info_at: Instant::now(),
+            show_info: false,
+            display_hdr: crate::hdr::display_hdr_enabled(),
         })
     }
 
@@ -361,6 +370,7 @@ impl Player {
         self.want_step = 0;
         self.hdr_checked = false;
         self.want_hdr = None;
+        self.info = Default::default();
         self.last_active = Instant::now();
         Ok(())
     }
@@ -448,6 +458,11 @@ impl Player {
         }
         if self.loaded && self.tracks_at.elapsed() > Duration::from_secs(2) {
             self.refresh_tracks();
+        }
+        if self.loaded && self.info_at.elapsed() > Duration::from_secs(1) {
+            self.info_at = Instant::now();
+            let (api, h) = (self.api, self.h);
+            self.info = crate::mediainfo::gather(&|k| api.get_string(h, k), false, self.display_hdr);
         }
     }
 
@@ -593,15 +608,19 @@ impl Player {
         if mute {
             self.toggle_mute();
         }
-        let (smaller, larger, prev_key, next_key) = ctx.input_mut(|i| {
+        let (smaller, larger, prev_key, next_key, info_key) = ctx.input_mut(|i| {
             use egui::{Key, Modifiers};
             (
                 i.consume_key(Modifiers::NONE, Key::OpenBracket),
                 i.consume_key(Modifiers::NONE, Key::CloseBracket),
                 i.consume_key(Modifiers::NONE, Key::P) || i.consume_key(Modifiers::NONE, Key::PageUp),
                 i.consume_key(Modifiers::NONE, Key::N) || i.consume_key(Modifiers::NONE, Key::PageDown),
+                i.consume_key(Modifiers::NONE, Key::I),
             )
         });
+        if info_key {
+            self.show_info = !self.show_info;
+        }
         if prev_key && self.has_prev {
             self.want_step = -1;
         }
@@ -627,7 +646,7 @@ impl Player {
             self.set_fullscreen(&ctx, false);
         }
         let moved = ctx.input(|i| i.pointer.delta().length_sq() > 0.0 || i.pointer.any_down());
-        if moved || space || left || right || up || down || mute || full || esc || smaller || larger || prev_key || next_key {
+        if moved || space || left || right || up || down || mute || full || esc || smaller || larger || prev_key || next_key || info_key {
             self.last_active = Instant::now();
         }
 
@@ -670,12 +689,37 @@ impl Player {
                             action = Action::Close;
                         }
                         ui.label(egui::RichText::new(self.title.clone()).color(PAPER).strong().size(16.0));
+                        if !self.info.badge.is_empty() {
+                            let b = egui::Button::new(egui::RichText::new(self.info.badge.clone()).color(INK).strong().size(12.0)).fill(AMBER).sense(egui::Sense::hover());
+                            ui.add(b).on_hover_text("This video is HDR. Info shows how it reaches your screen.");
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !self.info.rows.is_empty() && ui.selectable_label(self.show_info, "Info").on_hover_text("Video details (I)").clicked() {
+                                self.show_info = !self.show_info;
+                            }
+                        });
                     });
                 });
 
                 painter.rect_filled(bottom, 0.0, egui::Color32::from_black_alpha(170));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(bottom.shrink2(egui::vec2(16.0, 10.0))), |ui| {
                     self.controls_ui(ui, &ctx);
+                });
+            }
+
+            if self.show_info && !self.info.rows.is_empty() {
+                let h = 44.0 + self.info.rows.len() as f32 * 20.0;
+                let r = egui::Rect::from_min_size(egui::pos2(rect.right() - 396.0, rect.top() + 64.0), egui::vec2(380.0, h));
+                painter.rect_filled(r, 8.0, INK.gamma_multiply(0.92));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(r.shrink(14.0)), |ui| {
+                    ui.label(egui::RichText::new("Info").color(AMBER).strong().size(15.0));
+                    egui::Grid::new("foyer-info").num_columns(2).spacing(egui::vec2(14.0, 4.0)).show(ui, |ui| {
+                        for (k, v) in &self.info.rows {
+                            ui.label(egui::RichText::new(k).color(MUTED).size(13.0));
+                            ui.label(egui::RichText::new(v).color(PAPER).size(13.0));
+                            ui.end_row();
+                        }
+                    });
                 });
             }
 
