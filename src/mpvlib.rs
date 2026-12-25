@@ -464,6 +464,24 @@ pub fn self_check() -> (String, bool) {
     }
     api.destroy(h);
     r.push_str("destroy: ok\n");
+
+    // HDR window: every option it relies on must be understood by this libmpv build (the window itself needs a display).
+    match api.create() {
+        Ok(h2) => {
+            base_options(api, h2);
+            let (rejected, fatal) = crate::hdr::apply_options(api, h2, &crate::hdr::hdr_options(true));
+            r.push_str(&format!("hdr options: {} (rejected: {:?})\n", if fatal { "FAILED" } else { "ok" }, rejected));
+            if fatal {
+                ok = false;
+            }
+            api.destroy(h2);
+        }
+        Err(e) => {
+            r.push_str(&format!("hdr options: FAILED {}\n", e));
+            ok = false;
+        }
+    }
+    r.push_str(&format!("windows hdr enabled: {}\n", crate::hdr::display_hdr_enabled()));
     (r, ok)
 }
 

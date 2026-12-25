@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, hdr-windows]
     paths-ignore: ["docs/**", "**/*.md"]
   pull_request:
 

@@ -220,6 +220,8 @@ pub enum Action {
     External(String),
     /// Play the next (+1) or previous (-1) video of the folder.
     Step(i32),
+    /// The video is HDR and the display is too: reopen it (at this many seconds) in the HDR window.
+    SwitchHdr(f64),
 }
 
 pub struct Player {
@@ -249,6 +251,11 @@ pub struct Player {
     pub has_next: bool,
     ended: bool,
     want_step: i32,
+    /// Set by the app in Auto HDR mode on an HDR display: look at the video's color space once it is known.
+    pub probe_hdr: bool,
+    hdr_checked: bool,
+    want_hdr: Option<f64>,
+    resume: Option<f64>,
 }
 
 impl Player {
@@ -316,6 +323,10 @@ impl Player {
             has_next: false,
             ended: false,
             want_step: 0,
+            probe_hdr: false,
+            hdr_checked: false,
+            want_hdr: None,
+            resume: None,
         })
     }
 
@@ -333,8 +344,15 @@ impl Player {
         self.subs.clear();
         self.ended = false;
         self.want_step = 0;
+        self.hdr_checked = false;
+        self.want_hdr = None;
         self.last_active = Instant::now();
         Ok(())
+    }
+
+    /// Continue at this position once the video has loaded (used when coming back from the HDR window).
+    pub fn resume_at(&mut self, secs: f64) {
+        self.resume = if secs > 1.0 { Some(secs) } else { None };
     }
 
     pub fn volume(&self) -> f64 {
@@ -361,6 +379,9 @@ impl Player {
                 mpvlib::EVENT_NONE => break,
                 mpvlib::EVENT_FILE_LOADED => {
                     self.loaded = true;
+                    if let Some(t) = self.resume.take() {
+                        self.seek_abs(t);
+                    }
                     self.refresh_tracks();
                 }
                 mpvlib::EVENT_END_FILE => {
@@ -399,6 +420,15 @@ impl Player {
         self.paused = self.api.get_flag(self.h, "pause").unwrap_or(self.paused);
         self.muted = self.api.get_flag(self.h, "mute").unwrap_or(self.muted);
         self.buffering = self.api.get_flag(self.h, "paused-for-cache").unwrap_or(false);
+        if self.probe_hdr && self.loaded && !self.hdr_checked {
+            if let Some(g) = self.api.get_string(self.h, "video-params/gamma").filter(|g| !g.is_empty()) {
+                self.hdr_checked = true;
+                let p = self.api.get_string(self.h, "video-params/primaries").unwrap_or_default();
+                if crate::hdr::is_hdr_video(&p, &g) {
+                    self.want_hdr = Some(self.pos);
+                }
+            }
+        }
         if self.loaded && self.tracks_at.elapsed() > Duration::from_secs(2) {
             self.refresh_tracks();
         }
@@ -653,6 +683,11 @@ impl Player {
             }
         });
         ctx.request_repaint_after(Duration::from_millis(100));
+        if matches!(action, Action::None) {
+            if let Some(p) = self.want_hdr.take() {
+                action = Action::SwitchHdr(p);
+            }
+        }
         if matches!(action, Action::None) && self.want_step != 0 {
             action = Action::Step(self.want_step);
             self.want_step = 0;
