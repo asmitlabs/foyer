@@ -243,6 +243,11 @@ impl GoogleAuth {
         self.refresh.lock().unwrap().is_some()
     }
 
+    /// Drops the cached access token, so the next call gets a new one (after Google answered 401).
+    pub fn forget_access(&self) {
+        *self.access.lock().unwrap() = None;
+    }
+
     pub fn access_token(&self) -> Result<String, String> {
         {
             let cached = self.access.lock().unwrap();

@@ -279,6 +279,9 @@ pub struct Player {
     show_info: bool,
     display_hdr: bool,
     lang_pick: Option<(Kind, String)>,
+    /// Seconds actually played of this video, and where this session started in it (for delete after watching).
+    played: f64,
+    session_start: f64,
 }
 
 impl Player {
@@ -358,6 +361,8 @@ impl Player {
             show_info: false,
             display_hdr: crate::hdr::display_hdr_enabled(),
             lang_pick: None,
+            played: 0.0,
+            session_start: start.max(0.0),
         })
     }
 
@@ -370,13 +375,20 @@ impl Player {
         }
     }
 
+    /// Whether this video was watched to the end for real (not skipped to the credits). See downloads::really_watched.
+    pub fn really_watched(&self) -> bool {
+        crate::downloads::really_watched(self.pos, self.dur, self.session_start, self.played, self.finished)
+    }
+
     /// Switches to another video in the same mpv instance (no window or player restart).
     pub fn switch_to(&mut self, url: &str, title: &str, start: f64, opts: &str) -> Result<(), String> {
         self.api.set(self.h, "start", &format!("{}", start.max(0.0)));
         self.finished = false;
         run_loadfile(self.api, self.h, &loadfile_args(url, "replace", -1, opts)).map_err(|e| format!("mpv could not open the video: {}", e))?;
         self.title = title.to_string();
-        self.pos = 0.0;
+        self.pos = start.max(0.0);
+        self.played = 0.0;
+        self.session_start = start.max(0.0);
         self.dur = 0.0;
         self.paused = false;
         self.buffering = false;
@@ -460,7 +472,13 @@ impl Player {
     }
 
     fn poll(&mut self) {
+        let before = self.pos;
         self.pos = self.api.get_f64(self.h, "time-pos").unwrap_or(self.pos);
+        // Count only time that really played (small forward steps while playing), not seeks.
+        let step = self.pos - before;
+        if self.loaded && !self.paused && step > 0.0 && step < 3.0 {
+            self.played += step;
+        }
         self.dur = self.api.get_f64(self.h, "duration").unwrap_or(self.dur);
         self.paused = self.api.get_flag(self.h, "pause").unwrap_or(self.paused);
         self.muted = self.api.get_flag(self.h, "mute").unwrap_or(self.muted);

@@ -428,8 +428,11 @@ struct Shared {
     index: i64,
     volume: Option<f64>,
     sub_scale: Option<f64>,
-    /// Playlist indexes of videos that played to the end since the last call to `take_finished`.
-    finished: Vec<i64>,
+    /// Videos that played to the end since the last call to `take_finished`: (playlist index, really watched).
+    finished: Vec<(i64, bool)>,
+    /// Seconds actually played of the current video, and where it started (for delete after watching).
+    played: f64,
+    file_start: f64,
     /// Properties the app wants set; the worker applies them (the mpv handle belongs to it).
     sets: Vec<(String, String)>,
 }
@@ -563,9 +566,14 @@ impl HdrPlayer {
         }
     }
 
-    /// Playlist indexes of the videos that played to the end since the last call.
-    pub fn take_finished(&self) -> Vec<usize> {
-        self.shared.lock().map(|mut s| s.finished.drain(..).filter(|i| *i >= 0).map(|i| i as usize).collect()).unwrap_or_default()
+    /// The videos that played to the end since the last call: (playlist index, really watched, not skipped through).
+    pub fn take_finished(&self) -> Vec<(usize, bool)> {
+        self.shared.lock().map(|mut s| s.finished.drain(..).filter(|i| i.0 >= 0).map(|(i, w)| (i as usize, w)).collect()).unwrap_or_default()
+    }
+
+    /// Whether the video playing now has been watched to (near) its end for real.
+    pub fn really_watched_now(&self) -> bool {
+        self.shared.lock().map(|s| crate::downloads::really_watched(s.pos, s.dur, s.file_start, s.played, false)).unwrap_or(false)
     }
 
     /// Sets an mpv property from the app's thread (applied by the worker shortly after).
@@ -640,6 +648,9 @@ fn run(api: &'static Api, h: Handle, tx: Sender<HdrMsg>, ctx: egui::Context, sto
                     if let Ok(mut s) = shared.lock() {
                         s.index = playing;
                         s.dur = 0.0;
+                        s.played = 0.0;
+                        s.file_start = if need_seek { start_secs } else { 0.0 };
+                        s.pos = s.file_start;
                     }
                     if need_seek {
                         need_seek = false;
@@ -679,7 +690,8 @@ fn run(api: &'static Api, h: Handle, tx: Sender<HdrMsg>, ctx: egui::Context, sto
                         let e = unsafe { &*(data as *const mpvlib::EventEndFile) };
                         if e.reason == mpvlib::END_REASON_EOF {
                             if let Ok(mut s) = shared.lock() {
-                                s.finished.push(playing);
+                                let w = crate::downloads::really_watched(s.dur, s.dur, s.file_start, s.played, true);
+                                s.finished.push((playing, w));
                             }
                         }
                         if e.reason == mpvlib::END_REASON_ERROR && !ever_loaded && !reported {
@@ -708,6 +720,10 @@ fn run(api: &'static Api, h: Handle, tx: Sender<HdrMsg>, ctx: egui::Context, sto
             last_poll = Instant::now();
             if let Ok(mut s) = shared.lock() {
                 if let Some(p) = api.get_f64(h, "time-pos") {
+                    let step = p - s.pos;
+                    if step > 0.0 && step < 3.0 && !api.get_flag(h, "pause").unwrap_or(true) {
+                        s.played += step;
+                    }
                     s.pos = p;
                 }
                 if let Some(d) = api.get_f64(h, "duration") {
