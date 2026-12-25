@@ -93,6 +93,9 @@ class PlayerState {
     var inPip by mutableStateOf(false)
     /** Size text when the player is asking whether to delete a finished download, else empty. */
     var askDelete by mutableStateOf("")
+    var hdr by mutableStateOf(HdrKind.Sdr)
+    /** Rows for the Info panel, filled when it opens. */
+    var info by mutableStateOf<List<Pair<String, String>>>(emptyList())
 }
 
 /**
@@ -232,6 +235,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                     canPip = pipEnabled(),
                     onPip = { enterPip() },
                     onAnswerDelete = { delete -> answerDelete(delete) },
+                    onInfo = { state.info = mediaInfo() },
                     onExternal = { openExternalAndFinish() },
                     onClose = { finish() },
                     activity = this,
@@ -433,6 +437,8 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
     }
 
     private var hdrDisplay = DisplayHdr.NONE
+    private var hdrMode = HdrMode.Sdr
+    private var doviProfile: String? = null
 
     @Suppress("DEPRECATION")
     private fun detectDisplayHdr(): DisplayHdr {
@@ -454,9 +460,37 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
     /** Pick passthrough or SDR tone-mapping from the loaded video's colour parameters. */
     private fun applyHdr() {
         val m = live() ?: return
-        val video = classifyVideo(m.getPropertyString("video-params/primaries"), m.getPropertyString("video-params/gamma"))
+        val gamma = m.getPropertyString("video-params/gamma")
+        val video = classifyVideo(m.getPropertyString("video-params/primaries"), gamma)
         val decision = decideHdr(hdrDisplay, video)
         for ((k, v) in decision.options) runCatching { m.setPropertyString(k, v) }
+        hdrMode = decision.mode
+        doviProfile = runCatching { m.getPropertyString("current-tracks/video/dolby-vision-profile") }.getOrNull()
+        state.hdr = hdrKind(gamma, doviProfile)
+    }
+
+    /** What the Info panel shows: the video, the HDR decision and the tracks in use. */
+    private fun mediaInfo(): List<Pair<String, String>> {
+        val m = live() ?: return emptyList()
+        fun p(name: String): String? = runCatching { m.getPropertyString(name) }.getOrNull()?.takeIf { it.isNotBlank() }
+        val rows = ArrayList<Pair<String, String>>()
+        fun add(label: String, value: String?) {
+            if (!value.isNullOrBlank()) rows += label to value
+        }
+        add("Source", if (local != null) "Downloaded copy on this phone" else "Streaming from Google Drive")
+        add("Resolution", resolutionLabel(p("video-params/w")?.toIntOrNull(), p("video-params/h")?.toIntOrNull()))
+        add("Video codec", p("current-tracks/video/codec-desc") ?: p("video-codec") ?: p("current-tracks/video/codec"))
+        add("Frame rate", fpsLabel(p("container-fps")?.toDoubleOrNull() ?: p("estimated-vf-fps")?.toDoubleOrNull()))
+        add("Bit depth", (bitDepth(p("video-params/hw-pixelformat")) ?: bitDepth(p("video-params/pixelformat")))?.let { "$it-bit" })
+        add("Dynamic range", hdrLabel(state.hdr, doviProfile))
+        add("Colour", listOfNotNull(p("video-params/primaries"), p("video-params/gamma")).joinToString(" / "))
+        add("Decoder", p("hwdec-current")?.takeIf { it != "no" }?.let { "Hardware ($it)" } ?: "Software")
+        add("Screen", screenLabel(hdrDisplay))
+        add("Output", outputLabel(hdrMode))
+        add("Audio", state.tracks.firstOrNull { it.kind == TrackKind.Audio && it.selected }?.let { trackLabel(it) } ?: p("audio-codec-name"))
+        add("Subtitles", state.tracks.firstOrNull { it.kind == TrackKind.Sub && it.selected }?.let { trackLabel(it) } ?: "Off")
+        add("File size", humanBytes(local?.length() ?: item?.size ?: -1L))
+        return rows
     }
 
     override fun eventEndFile(reason: Int, error: Int) {
@@ -689,7 +723,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
 // Controls
 // ---------------------------------------------------------------------------------------------
 
-private enum class Panel { None, Audio, Subs, SubSize, Speed }
+private enum class Panel { None, Audio, Subs, SubSize, Speed, Info }
 
 @Composable
 private fun PlayerScreen(
@@ -705,6 +739,7 @@ private fun PlayerScreen(
     canPip: Boolean,
     onPip: () -> Unit,
     onAnswerDelete: (Boolean) -> Unit,
+    onInfo: () -> Unit,
     onExternal: () -> Unit,
     onClose: () -> Unit,
     activity: ComponentActivity,
@@ -858,6 +893,13 @@ private fun PlayerScreen(
                     activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
                 }) { Text("Lock", color = Muted) }
                 if (canPip) TextButton(onClick = onPip) { Text("PiP", color = Muted) }
+                if (state.hdr != HdrKind.Sdr) {
+                    Text(
+                        state.hdr.label, color = Ink, fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                        modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(Amber).padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+                TextButton(onClick = { onInfo(); panel = Panel.Info; poke() }) { Text("Info", color = Muted) }
                 TextButton(onClick = { panel = Panel.Audio; poke() }) { Text("Audio", color = Muted) }
                 TextButton(onClick = { panel = Panel.Subs; poke() }) { Text("Subtitles", color = Muted) }
                 TextButton(onClick = { panel = Panel.Speed; poke() }) { Text(speedLabel(state.speed), color = if (state.speed == 1.0) Muted else Amber) }
@@ -930,6 +972,7 @@ private fun PlayerScreen(
                     onSubScale(SUB_SCALES[i]); panel = Panel.None
                 }
             }
+            Panel.Info -> InfoPanel(state.info) { panel = Panel.None }
             Panel.Speed -> {
                 PickerPanel("Playback speed", SPEEDS.map { speedLabel(it) to (it == state.speed) }, "", { panel = Panel.None }) { i ->
                     onSpeed(SPEEDS[i]); panel = Panel.None
@@ -967,6 +1010,26 @@ private fun PickerPanel(title: String, rows: List<Pair<String, Boolean>>, empty:
                     ) {
                         Text(label, color = if (selected) Amber else Paper, fontSize = 15.sp, modifier = Modifier.weight(1f))
                         if (selected) Text("\u2713", color = Amber, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InfoPanel(rows: List<Pair<String, String>>, onDismiss: () -> Unit) {
+    Box(Modifier.fillMaxSize().background(Color(0x88000000)).clickable(onClick = onDismiss), contentAlignment = Alignment.CenterEnd) {
+        Column(
+            Modifier.fillMaxHeight().widthIn(min = 260.dp, max = 380.dp).background(PanelC).clickable(enabled = false) {}.padding(vertical = 12.dp),
+        ) {
+            Text("Info", color = Paper, fontWeight = FontWeight.Bold, fontSize = 17.sp, modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp))
+            if (rows.isEmpty()) Text("Nothing to show yet.", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(18.dp))
+            LazyColumn {
+                items(rows) { (label, value) ->
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 7.dp)) {
+                        Text(label, color = Muted, fontSize = 12.sp)
+                        Text(value, color = Paper, fontSize = 14.sp)
                     }
                 }
             }
