@@ -6,6 +6,7 @@ OUT=smoke-out
 mkdir -p "$OUT"
 
 adb install -r foyer.apk | tee "$OUT/install.txt"
+adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS
 adb logcat -c
 adb shell am start -n "$PKG/.MainActivity" | tee "$OUT/start.txt"
 sleep 10
