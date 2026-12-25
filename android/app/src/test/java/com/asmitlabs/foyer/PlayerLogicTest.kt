@@ -69,4 +69,24 @@ class PlayerLogicTest {
         assertEquals("XYZ", languageName("xyz"))
         assertEquals("", languageName("und"))
     }
+
+    @Test fun subtitleSizes() {
+        assertEquals("100%", subScaleLabel(1.0))
+        assertEquals("60%", subScaleLabel(0.6))
+        assertEquals("170%", subScaleLabel(1.7))
+        assertTrue(1.0 in SUB_SCALES)
+        assertEquals(1.4, cleanSubScale(1.4f), 0.0001)
+        assertEquals(1.0, cleanSubScale(Float.NaN), 0.0)
+        assertEquals(1.0, cleanSubScale(0f), 0.0)
+        assertEquals(1.0, cleanSubScale(9f), 0.0)
+    }
+
+    @Test fun pipShapes() {
+        assertNull(pipAspect(0, 1080))
+        assertNull(pipAspect(1920, 0))
+        assertEquals(1920 to 1080, pipAspect(1920, 1080))
+        assertEquals(1080 to 1920, pipAspect(1080, 1920))
+        assertEquals(238 to 100, pipAspect(3840, 1200)) // 3.2:1 is wider than Android allows
+        assertEquals(100 to 238, pipAspect(400, 2000))
+    }
 }

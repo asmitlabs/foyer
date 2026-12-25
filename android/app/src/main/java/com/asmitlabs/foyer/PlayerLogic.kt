@@ -118,3 +118,34 @@ fun parseTracks(count: Int, get: (String) -> String?): List<Track> {
 }
 
 fun resumeKey(fileId: String) = "r:$fileId"
+
+// ---- Player settings, shared with the library's More menu ----
+
+const val PREF_PIP = "pip"
+const val PREF_BACKGROUND = "bgplay"
+const val PREF_SUB_SCALE = "subscale"
+
+/** Subtitle text sizes offered in the player, as mpv sub-scale factors. */
+val SUB_SCALES = listOf(0.6, 0.8, 1.0, 1.2, 1.4, 1.7, 2.0)
+
+fun subScaleLabel(scale: Double): String = "${Math.round(scale * 100)}%"
+
+/** A saved subtitle size, or the normal size when the saved value is missing or unreasonable. */
+fun cleanSubScale(saved: Float): Double {
+    val v = saved.toDouble()
+    return if (v.isNaN() || v < 0.3 || v > 3.0) 1.0 else v
+}
+
+/**
+ * The picture-in-picture window shape for a video of [width] x [height], or null while the size is unknown.
+ * Android only accepts shapes between 1:2.39 and 2.39:1, so wider or taller videos are letterboxed a little.
+ */
+fun pipAspect(width: Long, height: Long): Pair<Int, Int>? {
+    if (width <= 0 || height <= 0) return null
+    val r = width.toDouble() / height
+    return when {
+        r > 2.38 -> 238 to 100
+        r < 1 / 2.38 -> 100 to 238
+        else -> width.toInt() to height.toInt()
+    }
+}

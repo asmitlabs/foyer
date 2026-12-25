@@ -105,14 +105,22 @@ class ProxyServer : NanoHTTPD("127.0.0.1", 0) {
 object ProxyHost {
     private var server: ProxyServer? = null
 
+    /**
+     * [keepAlive] starts the "Foyer is streaming" service, which keeps the app alive while another app plays.
+     * The built-in player leaves it off and keeps itself alive with its own media notification instead.
+     */
     @Synchronized
-    fun urlFor(ctx: Context, item: Item): String {
+    fun urlFor(ctx: Context, item: Item, keepAlive: Boolean = true): String {
         val s = server ?: ProxyServer().also {
             it.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
             server = it
         }
-        ContextCompat.startForegroundService(ctx, Intent(ctx, ProxyService::class.java))
+        if (keepAlive) keepAlive(ctx)
         return s.url(item.id, item.name)
+    }
+
+    fun keepAlive(ctx: Context) {
+        ContextCompat.startForegroundService(ctx, Intent(ctx, ProxyService::class.java))
     }
 
     @Synchronized

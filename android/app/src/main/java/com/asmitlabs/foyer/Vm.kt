@@ -34,6 +34,8 @@ class Vm(app: Application) : AndroidViewModel(app) {
     var libraries by mutableStateOf(loadLibraries())
     var posters by mutableStateOf(prefs.getBoolean("posters", true))
     var builtIn by mutableStateOf(prefs.getBoolean("builtin", true))
+    var pip by mutableStateOf(prefs.getBoolean(PREF_PIP, true))
+    var backgroundPlay by mutableStateOf(prefs.getBoolean(PREF_BACKGROUND, true))
 
     val metas = mutableStateMapOf<String, Meta>()
     private val asked = HashSet<String>()
@@ -185,5 +187,15 @@ class Vm(app: Application) : AndroidViewModel(app) {
     fun useBuiltIn(on: Boolean) {
         builtIn = on
         prefs.edit().putBoolean("builtin", on).apply()
+    }
+
+    fun usePip(on: Boolean) {
+        pip = on
+        prefs.edit().putBoolean(PREF_PIP, on).apply()
+    }
+
+    fun useBackgroundPlay(on: Boolean) {
+        backgroundPlay = on
+        prefs.edit().putBoolean(PREF_BACKGROUND, on).apply()
     }
 }

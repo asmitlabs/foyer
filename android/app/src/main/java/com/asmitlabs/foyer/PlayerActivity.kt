@@ -1,8 +1,15 @@
 package com.asmitlabs.foyer
 
+import android.app.PendingIntent
+import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.graphics.drawable.Icon
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -10,6 +17,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Rational
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
@@ -61,9 +69,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
 import dev.jdtech.mpv.MPVLib
 import dev.jdtech.mpv.MPVLib.MpvEvent
 import dev.jdtech.mpv.MPVLib.MpvFormat
@@ -79,6 +89,8 @@ class PlayerState {
     var tracks by mutableStateOf<List<Track>>(emptyList())
     var error by mutableStateOf("")
     var title by mutableStateOf("")
+    var subScale by mutableStateOf(1.0)
+    var inPip by mutableStateOf(false)
 }
 
 /**
@@ -97,8 +109,35 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
     private var lastSaved = 0L
     private var focusRequest: AudioFocusRequest? = null
     private var hadFocusLoss = false
+    private var videoW = 0L
+    private var videoH = 0L
+    private var backgroundService = false
+    private var hiddenVid: String? = null
+    private var receiving = false
 
     private val prefs by lazy { getSharedPreferences("foyer", Context.MODE_PRIVATE) }
+    private val pipSupported by lazy { packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE) }
+
+    /** The PiP play/pause button, and headphones being unplugged. */
+    private val receiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            when (i.action) {
+                ACTION_PIP_TOGGLE -> togglePause()
+                AudioManager.ACTION_AUDIO_BECOMING_NOISY -> live()?.setPropertyBoolean("pause", true)
+            }
+        }
+    }
+
+    /** What the media notification and lock screen buttons do. */
+    private val controls = object : PlaybackBridge.Controls {
+        override fun play() {
+            live()?.setPropertyBoolean("pause", false)
+            requestAudioFocus()
+        }
+        override fun pause() { live()?.setPropertyBoolean("pause", true) }
+        override fun seekTo(seconds: Double) = this@PlayerActivity.seekTo(seconds)
+        override fun close() = finish()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -111,6 +150,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         val it = Item(id, name, "video/*", intent.getLongExtra(EXTRA_SIZE, -1L), "")
         item = it
         state.title = name
+        state.subScale = cleanSubScale(prefs.getFloat(PREF_SUB_SCALE, 1f))
 
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -125,7 +165,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         hideBars()
 
         try {
-            url = ProxyHost.urlFor(this, it)
+            url = ProxyHost.urlFor(this, it, keepAlive = false)
             val m = MPVLib.create(this) ?: throw IllegalStateException("libmpv did not start")
             mpv = m
             configure(m)
@@ -139,10 +179,28 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
             m.observeProperty("track-list/count", MpvFormat.MPV_FORMAT_INT64)
             m.observeProperty("aid", MpvFormat.MPV_FORMAT_STRING)
             m.observeProperty("sid", MpvFormat.MPV_FORMAT_STRING)
+            m.observeProperty("video-params/dw", MpvFormat.MPV_FORMAT_INT64)
+            m.observeProperty("video-params/dh", MpvFormat.MPV_FORMAT_INT64)
         } catch (e: Throwable) {
             fallBack(it, e.message)
             return
         }
+
+        // Only one built-in player at a time: picking a new video while one sits in PiP closes the old one.
+        PlaybackBridge.controls?.close()
+        PlaybackBridge.state = state
+        PlaybackBridge.controls = controls
+
+        val filter = IntentFilter(ACTION_PIP_TOGGLE).apply { addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY) }
+        ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        receiving = true
+
+        addOnPictureInPictureModeChangedListener { info ->
+            state.inPip = info.isInPictureInPictureMode
+            // Leaving PiP while stopped means the user swiped the PiP window away: close the player.
+            if (!info.isInPictureInPictureMode && lifecycle.currentState == Lifecycle.State.CREATED) finish()
+        }
+        updatePip()
 
         setContent {
             FoyerTheme {
@@ -155,6 +213,9 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                     onPickAudio = { setAudio(it) },
                     onPickSub = { setSub(it) },
                     onSpeed = { setSpeed(it) },
+                    onSubScale = { setSubScale(it) },
+                    canPip = pipEnabled(),
+                    onPip = { enterPip() },
                     onExternal = { openExternalAndFinish() },
                     onClose = { finish() },
                     activity = this,
@@ -179,6 +240,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         m.setOptionString("osd-level", "0")
         m.setOptionString("input-default-bindings", "no")
         m.setOptionString("sub-auto", "no")
+        m.setOptionString("sub-scale", state.subScale.toString())
         m.setOptionString("cache", "yes")
         m.setOptionString("demuxer-max-bytes", "64MiB")
         m.setOptionString("demuxer-max-back-bytes", "32MiB")
@@ -219,6 +281,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
 
     private fun startPlayback(m: MPVLib) {
         requestAudioFocus()
+        if (prefs.getBoolean(PREF_BACKGROUND, true)) backgroundService = PlaybackService.start(this)
         val saved = prefs.getLong(resumeKey(item!!.id), 0L).toDouble()
         val start = resumeStart(saved, 0.0)
         val cmd = if (start != null) {
@@ -260,6 +323,51 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
 
     private fun setSpeed(s: Double) {
         live()?.setPropertyDouble("speed", s)
+    }
+
+    private fun setSubScale(s: Double) {
+        state.subScale = s
+        live()?.setPropertyDouble("sub-scale", s)
+        prefs.edit().putFloat(PREF_SUB_SCALE, s.toFloat()).apply()
+    }
+
+    // ---- Picture-in-picture ----
+
+    private fun pipEnabled() = pipSupported && prefs.getBoolean(PREF_PIP, true)
+
+    private fun pipParams(): PictureInPictureParams {
+        val b = PictureInPictureParams.Builder()
+        pipAspect(videoW, videoH)?.let { (w, h) -> b.setAspectRatio(Rational(w, h)) }
+        val playing = !state.paused
+        val icon = Icon.createWithResource(this, if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play)
+        val label = if (playing) "Pause" else "Play"
+        val pi = PendingIntent.getBroadcast(
+            this, 0, Intent(ACTION_PIP_TOGGLE).setPackage(packageName),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        b.setActions(listOf(RemoteAction(icon, label, label, pi)))
+        if (Build.VERSION.SDK_INT >= 31) {
+            // Android 12+ moves a playing video into PiP by itself when the user goes home.
+            b.setAutoEnterEnabled(pipEnabled() && playing && state.error.isEmpty())
+            b.setSeamlessResizeEnabled(false)
+        }
+        return b.build()
+    }
+
+    private fun updatePip() {
+        if (!pipSupported || destroyed) return
+        runCatching { setPictureInPictureParams(pipParams()) }
+    }
+
+    private fun enterPip() {
+        if (!pipEnabled() || state.error.isNotEmpty()) return
+        runCatching { enterPictureInPictureMode(pipParams()) }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        // Before Android 12 there is no auto-enter, so go into PiP when the user leaves with a video playing.
+        if (Build.VERSION.SDK_INT < 31 && !state.paused) enterPip()
     }
 
     // ---- Events from mpv. These arrive on mpv's own thread, so hop to main. ----
@@ -316,20 +424,29 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                 "duration" -> state.duration = value
                 "speed" -> state.speed = value
             }
+            if (property != "time-pos") PlaybackBridge.changed()
         }
     }
 
     override fun eventProperty(property: String, value: Boolean) {
         main.post {
             when (property) {
-                "pause" -> state.paused = value
+                "pause" -> {
+                    state.paused = value
+                    updatePip()
+                    PlaybackBridge.changed()
+                }
                 "paused-for-cache" -> state.buffering = value
             }
         }
     }
 
     override fun eventProperty(property: String, value: Long) {
-        if (property == "track-list/count") main.post { refreshTracks() }
+        when (property) {
+            "track-list/count" -> main.post { refreshTracks() }
+            "video-params/dw" -> main.post { if (value > 0 && value != videoW) { videoW = value; updatePip() } }
+            "video-params/dh" -> main.post { if (value > 0 && value != videoH) { videoH = value; updatePip() } }
+        }
     }
 
     override fun eventProperty(property: String, value: String) {
@@ -349,6 +466,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         if (now - lastSaved < 5000) return
         lastSaved = now
         saveResume()
+        PlaybackBridge.changed()
     }
 
     private fun saveResume() {
@@ -390,7 +508,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
 
     private fun fallBack(it: Item, why: String?) {
         Toast.makeText(this, "Foyer's built-in player could not start${if (why.isNullOrBlank()) "" else " ($why)"}. Opening another player app.", Toast.LENGTH_LONG).show()
-        val u = if (url.isNotEmpty()) url else runCatching { ProxyHost.urlFor(this, it) }.getOrDefault("")
+        val u = if (url.isNotEmpty()) url.also { runCatching { ProxyHost.keepAlive(this) } } else runCatching { ProxyHost.urlFor(this, it) }.getOrDefault("")
         if (u.isEmpty() || !Handoff.open(this, u, it.name)) {
             Toast.makeText(this, "No video player app found. Install VLC, mpv or MX Player.", Toast.LENGTH_LONG).show()
         }
@@ -400,6 +518,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
 
     private fun openExternalAndFinish() {
         val it = item ?: return
+        runCatching { ProxyHost.keepAlive(this) }
         if (Handoff.open(this, url, it.name)) {
             live()?.setPropertyBoolean("pause", true)
             finish()
@@ -421,10 +540,35 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         if (hasFocus) hideBars()
     }
 
+    override fun onStart() {
+        super.onStart()
+        showVideo()
+    }
+
     override fun onStop() {
         super.onStop()
         saveResume()
-        live()?.setPropertyBoolean("pause", true)
+        if (backgroundService && !isFinishing) {
+            // Background play: keep the audio going, but stop decoding pictures nobody can see.
+            hideVideo()
+        } else {
+            live()?.setPropertyBoolean("pause", true)
+        }
+    }
+
+    private fun hideVideo() {
+        val m = live() ?: return
+        if (hiddenVid != null) return
+        val v = m.getPropertyString("vid") ?: return
+        if (v == "no") return
+        hiddenVid = v
+        m.setPropertyString("vid", "no")
+    }
+
+    private fun showVideo() {
+        val v = hiddenVid ?: return
+        hiddenVid = null
+        live()?.setPropertyString("vid", v)
     }
 
     override fun onDestroy() {
@@ -436,6 +580,16 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         if (destroyed) return
         destroyed = true
         main.removeCallbacksAndMessages(null)
+        if (receiving) {
+            runCatching { unregisterReceiver(receiver) }
+            receiving = false
+        }
+        if (PlaybackBridge.controls === controls) {
+            PlaybackBridge.controls = null
+            PlaybackBridge.state = null
+            if (backgroundService) PlaybackService.stop(this)
+        }
+        backgroundService = false
         val m = mpv ?: return
         mpv = null
         runCatching { saveResumeFinal() }
@@ -453,6 +607,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         const val EXTRA_ID = "id"
         const val EXTRA_NAME = "name"
         const val EXTRA_SIZE = "size"
+        private const val ACTION_PIP_TOGGLE = "com.asmitlabs.foyer.PIP_TOGGLE"
 
         fun intent(ctx: Context, item: Item): Intent =
             Intent(ctx, PlayerActivity::class.java)
@@ -466,7 +621,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
 // Controls
 // ---------------------------------------------------------------------------------------------
 
-private enum class Panel { None, Audio, Subs, Speed }
+private enum class Panel { None, Audio, Subs, SubSize, Speed }
 
 @Composable
 private fun PlayerScreen(
@@ -478,6 +633,9 @@ private fun PlayerScreen(
     onPickAudio: (Int) -> Unit,
     onPickSub: (Int) -> Unit,
     onSpeed: (Double) -> Unit,
+    onSubScale: (Double) -> Unit,
+    canPip: Boolean,
+    onPip: () -> Unit,
     onExternal: () -> Unit,
     onClose: () -> Unit,
     activity: ComponentActivity,
@@ -505,6 +663,14 @@ private fun PlayerScreen(
         }
     }
 
+    // The PiP window is too small for controls: show only the picture.
+    LaunchedEffect(state.inPip) {
+        if (state.inPip) {
+            panel = Panel.None
+            show = false
+        }
+    }
+
     BackHandler(enabled = panel != Panel.None) { panel = Panel.None }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
@@ -515,7 +681,7 @@ private fun PlayerScreen(
         )
 
         // Gesture layer: tap toggles controls, double tap seeks, vertical drag changes brightness (left) or volume (right).
-        Box(
+        if (!state.inPip) Box(
             Modifier.fillMaxSize()
                 .pointerInput(Unit) {
                     detectTapGestures(
@@ -543,7 +709,7 @@ private fun PlayerScreen(
                 },
         )
 
-        if (flash.isNotEmpty()) {
+        if (flash.isNotEmpty() && !state.inPip) {
             Text(
                 flash, color = Paper, fontSize = 20.sp, fontWeight = FontWeight.Bold,
                 modifier = Modifier.align(Alignment.Center).clip(RoundedCornerShape(12.dp)).background(Color(0xAA000000)).padding(horizontal = 18.dp, vertical = 10.dp),
@@ -554,7 +720,7 @@ private fun PlayerScreen(
             CircularProgressIndicator(Modifier.align(Alignment.Center), color = Amber)
         }
 
-        if (state.error.isNotEmpty()) {
+        if (state.error.isNotEmpty() && !state.inPip) {
             Column(
                 Modifier.align(Alignment.Center).widthIn(max = 420.dp).clip(RoundedCornerShape(14.dp)).background(PanelC).padding(20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -566,7 +732,7 @@ private fun PlayerScreen(
             }
         }
 
-        if (show && state.error.isEmpty()) {
+        if (show && state.error.isEmpty() && !state.inPip) {
             // Top bar
             Row(
                 Modifier.align(Alignment.TopCenter).fillMaxWidth().background(Color(0x99000000)).padding(horizontal = 8.dp, vertical = 6.dp),
@@ -586,6 +752,7 @@ private fun PlayerScreen(
                     else if (landscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                     poke()
                 }) { Text(if (locked) "Unlock" else "Lock", color = if (locked) Amber else Muted) }
+                if (canPip) TextButton(onClick = onPip) { Text("PiP", color = Muted) }
                 TextButton(onClick = { panel = Panel.Audio; poke() }) { Text("Audio", color = Muted) }
                 TextButton(onClick = { panel = Panel.Subs; poke() }) { Text("Subtitles", color = Muted) }
                 TextButton(onClick = { panel = Panel.Speed; poke() }) { Text(speedLabel(state.speed), color = if (state.speed == 1.0) Muted else Amber) }
@@ -617,7 +784,7 @@ private fun PlayerScreen(
             }
         }
 
-        when (panel) {
+        if (!state.inPip) when (panel) {
             Panel.None -> {}
             Panel.Audio -> {
                 val list = state.tracks.filter { it.kind == TrackKind.Audio }
@@ -627,9 +794,20 @@ private fun PlayerScreen(
             }
             Panel.Subs -> {
                 val list = state.tracks.filter { it.kind == TrackKind.Sub }
-                val rows = listOf("Off" to list.none { it.selected }) + list.map { trackLabel(it) to it.selected }
+                val rows = listOf("Text size: ${subScaleLabel(state.subScale)}" to false, "Off" to list.none { it.selected }) +
+                    list.map { trackLabel(it) to it.selected }
                 PickerPanel("Subtitles", rows, "", { panel = Panel.None }) { i ->
-                    onPickSub(if (i == 0) 0 else list[i - 1].id); panel = Panel.None
+                    when (i) {
+                        0 -> { panel = Panel.SubSize }
+                        1 -> { onPickSub(0); panel = Panel.None }
+                        else -> { onPickSub(list[i - 2].id); panel = Panel.None }
+                    }
+                }
+            }
+            Panel.SubSize -> {
+                val rows = SUB_SCALES.map { subScaleLabel(it) to (kotlin.math.abs(it - state.subScale) < 0.001) }
+                PickerPanel("Subtitle size", rows, "", { panel = Panel.None }) { i ->
+                    onSubScale(SUB_SCALES[i]); panel = Panel.None
                 }
             }
             Panel.Speed -> {

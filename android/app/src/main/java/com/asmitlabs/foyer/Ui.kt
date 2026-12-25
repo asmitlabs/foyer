@@ -240,6 +240,16 @@ private fun Menu(vm: Vm) {
                 text = { Text(if (vm.builtIn) "Open videos in another app" else "Use Foyer's built-in player") },
                 onClick = { vm.useBuiltIn(!vm.builtIn); open = false },
             )
+            if (vm.builtIn) {
+                DropdownMenuItem(
+                    text = { Text(if (vm.pip) "Turn picture-in-picture off" else "Turn picture-in-picture on") },
+                    onClick = { vm.usePip(!vm.pip); open = false },
+                )
+                DropdownMenuItem(
+                    text = { Text(if (vm.backgroundPlay) "Turn background play off" else "Turn background play on") },
+                    onClick = { vm.useBackgroundPlay(!vm.backgroundPlay); open = false },
+                )
+            }
             DropdownMenuItem(text = { Text("Sign out") }, onClick = { open = false; vm.signOut() })
         }
     }
