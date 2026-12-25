@@ -248,11 +248,13 @@ pub struct Player {
     pub has_prev: bool,
     pub has_next: bool,
     ended: bool,
+    /// Playback reached the end of the video (stays set until another video is loaded).
+    finished: bool,
     want_step: i32,
 }
 
 impl Player {
-    pub fn new(ctx: &egui::Context, url: &str, title: &str, volume: f64, sub_scale: f64) -> Result<Player, String> {
+    pub fn new(ctx: &egui::Context, url: &str, title: &str, volume: f64, sub_scale: f64, start: f64) -> Result<Player, String> {
         let api = mpvlib::api()?;
         let h = api.create()?;
         mpvlib::base_options(api, h);
@@ -283,6 +285,7 @@ impl Player {
         api.set(h, "volume", &format!("{}", volume));
         let sub_scale = sub_scale.clamp(SUB_SCALE_MIN, SUB_SCALE_MAX);
         api.set(h, "sub-scale", &format!("{}", sub_scale));
+        api.set(h, "start", &format!("{}", start.max(0.0)));
         if let Err(e) = api.command(h, &["loadfile", url]) {
             api.destroy(h);
             return Err(format!("mpv could not open the video: {}", e));
@@ -315,12 +318,24 @@ impl Player {
             has_prev: false,
             has_next: false,
             ended: false,
+            finished: false,
             want_step: 0,
         })
     }
 
+    /// (position, duration, reached the end) once the video is playing; None while it is still opening.
+    pub fn progress(&self) -> Option<(f64, f64, bool)> {
+        if self.loaded && self.dur > 0.0 {
+            Some((self.pos, self.dur, self.finished))
+        } else {
+            None
+        }
+    }
+
     /// Switches to another video in the same mpv instance (no window or player restart).
-    pub fn switch_to(&mut self, url: &str, title: &str) -> Result<(), String> {
+    pub fn switch_to(&mut self, url: &str, title: &str, start: f64) -> Result<(), String> {
+        self.api.set(self.h, "start", &format!("{}", start.max(0.0)));
+        self.finished = false;
         self.api.command(self.h, &["loadfile", url, "replace"]).map_err(|e| format!("mpv could not open the video: {}", e))?;
         self.title = title.to_string();
         self.pos = 0.0;
@@ -368,6 +383,7 @@ impl Player {
                         let e = unsafe { &*(data as *const mpvlib::EventEndFile) };
                         if e.reason == mpvlib::END_REASON_EOF {
                             self.ended = true;
+                            self.finished = true;
                         }
                         if e.reason == mpvlib::END_REASON_ERROR {
                             let mut m = self.api.err(e.error);

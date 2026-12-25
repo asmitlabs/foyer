@@ -5,6 +5,7 @@ mod drive;
 mod meta;
 mod mpvlib;
 mod player;
+mod progress;
 mod proxy;
 mod selftest;
 
@@ -183,6 +184,10 @@ struct App {
     /// The videos of the folder being played from, in episode order, and which one is playing.
     playlist: Vec<drive::Item>,
     playlist_pos: usize,
+    /// Folder the playing video was started from.
+    player_path: Vec<(String, String)>,
+    progress: progress::Store,
+    progress_saved: std::time::Instant,
     closing: Option<player::Player>,
     // posters
     has_tmdb: bool,
@@ -257,6 +262,9 @@ impl App {
             player_item: None,
             playlist: vec![],
             playlist_pos: 0,
+            player_path: vec![],
+            progress: progress::Store::load(),
+            progress_saved: std::time::Instant::now(),
             closing: None,
             has_tmdb,
             req_tx,
@@ -400,10 +408,11 @@ impl App {
         }
         let url = self.proxy.as_ref().map(|p| p.url(&item.id, &item.name)).unwrap_or_default();
         if pname == BUILTIN {
-            match player::Player::new(&self.egui_ctx, &url, &item.name, self.cfg.volume as f64, self.cfg.sub_scale as f64 / 100.0) {
+            match player::Player::new(&self.egui_ctx, &url, &item.name, self.cfg.volume as f64, self.cfg.sub_scale as f64 / 100.0, self.progress.resume_point(&item.id)) {
                 Ok(p) => {
                     self.player = Some(p);
                     self.player_item = Some(item.clone());
+                    self.player_path = self.path.clone();
                     self.build_playlist(item);
                     self.note.clear();
                     return;
@@ -420,7 +429,12 @@ impl App {
 
     /// Collects the videos next to `item` (same folder) so the player can go to the previous / next episode.
     fn build_playlist(&mut self, item: &drive::Item) {
-        let mut list: Vec<drive::Item> = self.cache.get(&self.cur_key()).cloned().unwrap_or_default().into_iter().filter(|i| i.is_video()).collect();
+        let key = self.cur_key();
+        self.build_playlist_from(&key, item);
+    }
+
+    fn build_playlist_from(&mut self, key: &str, item: &drive::Item) {
+        let mut list: Vec<drive::Item> = self.cache.get(key).cloned().unwrap_or_default().into_iter().filter(|i| i.is_video()).collect();
         list.sort_by(|a, b| natural_cmp(&a.name, &b.name));
         self.playlist_pos = list.iter().position(|i| i.id == item.id).unwrap_or(0);
         self.playlist = list;
@@ -435,16 +449,30 @@ impl App {
         }
     }
 
+    /// Saves where the playing video is, so it can be resumed and marked as watched.
+    fn record_progress(&mut self) {
+        let (Some(p), Some(item)) = (self.player.as_ref(), self.player_item.as_ref()) else { return };
+        if let Some((pos, dur, finished)) = p.progress() {
+            if finished || pos >= 5.0 {
+                self.progress.record(&item.id, &item.name, &item.mime, item.size, &self.player_path, pos, dur, finished);
+            }
+        }
+        self.progress.save_if_dirty();
+        self.progress_saved = std::time::Instant::now();
+    }
+
     /// Plays the previous (-1) or next (+1) video of the folder inside the running player.
     fn step_player(&mut self, delta: i32) {
         let to = self.playlist_pos as i64 + delta as i64;
         if to < 0 || to as usize >= self.playlist.len() {
             return;
         }
+        self.record_progress();
         let item = self.playlist[to as usize].clone();
+        let start = self.progress.resume_point(&item.id);
         let url = self.proxy.as_ref().map(|p| p.url(&item.id, &item.name)).unwrap_or_default();
         let ok = match self.player.as_mut() {
-            Some(p) => p.switch_to(&url, &item.name),
+            Some(p) => p.switch_to(&url, &item.name, start),
             None => return,
         };
         match ok {
@@ -497,6 +525,7 @@ impl App {
 
     /// Leaves the built-in player; with `external` set, also opens the same video in an external player.
     fn end_player(&mut self, ctx: &egui::Context, external: Option<String>) {
+        self.record_progress();
         if let Some(mut p) = self.player.take() {
             self.cfg.volume = p.volume().round().clamp(0.0, 130.0) as u32;
             self.cfg.sub_scale = (p.sub_scale() * 100.0).round().clamp(30.0, 400.0) as u32;
@@ -557,9 +586,13 @@ impl App {
     fn view_library(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let key = self.cur_key();
         self.ensure(ctx, &key);
+        let at_home_now = self.path.is_empty() && self.filter.is_empty();
         let mut nav: Option<Nav> = None;
         let mut play: Option<drive::Item> = None;
         let mut play_with: PlayWith = None;
+        let mut resume: Option<(String, progress::Entry)> = None;
+        let mut mark: Option<(drive::Item, bool)> = None;
+        let cont = if at_home_now { self.progress.continue_list() } else { vec![] };
         let players = self.players();
         let libs = self.cfg.libraries.clone();
         let at_home = self.path.is_empty();
@@ -742,7 +775,7 @@ impl App {
                                 Some(m) => m.title.clone(),
                                 None => if g.title.is_empty() { it.name.clone() } else { g.title.clone() },
                             };
-                            draw_card(ui, rect, &resp, it, &title, self.tex.get(&k), sel);
+                            draw_card(ui, rect, &resp, it, &title, self.tex.get(&k), sel, self.progress.state(&it.id) == progress::State::Watched);
                             if resp.clicked() {
                                 self.selected = Some(it.id.clone());
                             }
@@ -753,7 +786,8 @@ impl App {
                                     play = Some(it.clone());
                                 }
                             }
-                            resp.context_menu(|ui| item_menu(ui, it, &players, &libs, &mut nav, &mut play_with));
+                            let st = self.progress.state(&it.id);
+                            resp.context_menu(|ui| item_menu(ui, it, &players, &libs, &mut nav, &mut play_with, st, &mut mark));
                         }
                     });
                     if rows.is_empty() && !self.loading.contains(&key) && !self.errors.contains_key(&key) {
@@ -762,6 +796,28 @@ impl App {
                 });
             } else {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    if !cont.is_empty() {
+                        ui.label(RichText::new("Continue watching").strong().size(16.0));
+                        ui.add_space(4.0);
+                        for (id, e) in &cont {
+                            ui.horizontal(|ui| {
+                                if ui.add(egui::Button::new(RichText::new("Resume").color(INK).strong()).fill(AMBER)).clicked() {
+                                    resume = Some((id.clone(), e.clone()));
+                                }
+                                ui.label(&e.name);
+                                ui.label(RichText::new(format!("{} / {}", player::fmt_time(e.pos), player::fmt_time(e.dur))).color(AMBER));
+                                if let Some(folder) = e.path.last() {
+                                    ui.label(RichText::new(format!("in {}", folder.1)).color(DIM));
+                                }
+                                if ui.small_button("x").on_hover_text("Remove from this list").clicked() {
+                                    mark = Some((drive::Item { id: id.clone(), name: e.name.clone(), mime: e.mime.clone(), size: e.size, ..Default::default() }, false));
+                                }
+                            });
+                        }
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                    }
                     egui::Grid::new("files").striped(true).num_columns(3).min_col_width(90.0).show(ui, |ui| {
                         ui.label(RichText::new("Name").color(MUTED));
                         ui.label(RichText::new("Size").color(MUTED));
@@ -772,7 +828,19 @@ impl App {
                             let r = ui
                                 .horizontal(|ui| {
                                     file_icon(ui, if it.is_dir() { 0 } else if it.is_video() { 1 } else { 2 });
-                                    ui.selectable_label(sel, it.name.clone())
+                                    let r = ui.selectable_label(sel, it.name.clone());
+                                    if it.is_video() {
+                                        match self.progress.state(&it.id) {
+                                            progress::State::Watched => {
+                                                ui.label(RichText::new("Watched").size(11.0).color(DIM));
+                                            }
+                                            progress::State::Partial(pos, dur) => {
+                                                ui.label(RichText::new(format!("{} / {}", player::fmt_time(pos), player::fmt_time(dur))).size(11.0).color(AMBER));
+                                            }
+                                            progress::State::New => {}
+                                        }
+                                    }
+                                    r
                                 })
                                 .inner;
                             if r.clicked() {
@@ -785,7 +853,8 @@ impl App {
                                     play = Some(it.clone());
                                 }
                             }
-                            r.context_menu(|ui| item_menu(ui, it, &players, &libs, &mut nav, &mut play_with));
+                            let st = self.progress.state(&it.id);
+                            r.context_menu(|ui| item_menu(ui, it, &players, &libs, &mut nav, &mut play_with, st, &mut mark));
                             ui.label(if it.is_dir() { String::new() } else { human(it.size) });
                             if at_home {
                                 ui.label(RichText::new(it.section.clone()).color(MUTED));
@@ -806,6 +875,23 @@ impl App {
             }
         });
 
+        if let Some((it, watched)) = mark {
+            if watched {
+                self.progress.mark_watched(&it.id, &it.name, &it.mime, it.size, &self.path);
+            } else {
+                self.progress.mark_unwatched(&it.id);
+            }
+            self.progress.save_if_dirty();
+        }
+        if let Some((id, e)) = resume {
+            self.path = e.path.clone();
+            self.left_folder();
+            self.filter.clear();
+            let k = self.cur_key();
+            self.ensure(ctx, &k);
+            let it = drive::Item { id, name: e.name, mime: e.mime, size: e.size, ..Default::default() };
+            self.play(&it, None);
+        }
         if let Some(it) = play {
             self.play(&it, None);
         }
@@ -846,7 +932,7 @@ impl App {
     }
 }
 
-fn item_menu(ui: &mut egui::Ui, it: &drive::Item, players: &[(String, String)], libs: &[(String, String)], nav: &mut Option<Nav>, play_with: &mut PlayWith) {
+fn item_menu(ui: &mut egui::Ui, it: &drive::Item, players: &[(String, String)], libs: &[(String, String)], nav: &mut Option<Nav>, play_with: &mut PlayWith, state: progress::State, mark: &mut Option<(drive::Item, bool)>) {
     if it.is_dir() {
         if ui.button("Open").clicked() {
             *nav = Some(Nav::Into(it.id.clone(), it.name.clone()));
@@ -870,10 +956,20 @@ fn item_menu(ui: &mut egui::Ui, it: &drive::Item, players: &[(String, String)], 
                 ui.close();
             }
         }
+        ui.separator();
+        if state == progress::State::Watched {
+            if ui.button("Mark as not watched").clicked() {
+                *mark = Some((it.clone(), false));
+                ui.close();
+            }
+        } else if ui.button("Mark as watched").clicked() {
+            *mark = Some((it.clone(), true));
+            ui.close();
+        }
     }
 }
 
-fn draw_card(ui: &egui::Ui, rect: egui::Rect, resp: &egui::Response, it: &drive::Item, title: &str, tex: Option<&egui::TextureHandle>, selected: bool) {
+fn draw_card(ui: &egui::Ui, rect: egui::Rect, resp: &egui::Response, it: &drive::Item, title: &str, tex: Option<&egui::TextureHandle>, selected: bool, watched: bool) {
     let p = ui.painter();
     p.rect_filled(rect, 8.0, if selected { Color32::from_rgb(0x2d, 0x31, 0x3d) } else { RAISED });
     let poster = egui::Rect::from_min_size(rect.min, egui::vec2(CARD_W, POSTER_H));
@@ -893,6 +989,11 @@ fn draw_card(ui: &egui::Ui, rect: egui::Rect, resp: &egui::Response, it: &drive:
             }
         }
     }
+    if watched {
+        let badge = egui::Rect::from_min_size(poster.right_top() + egui::vec2(-74.0, 6.0), egui::vec2(68.0, 20.0));
+        p.rect_filled(badge, 10.0, Color32::from_black_alpha(190));
+        p.text(badge.center(), egui::Align2::CENTER_CENTER, "Watched", egui::FontId::proportional(12.0), AMBER);
+    }
     if selected || resp.hovered() {
         p.rect_stroke(rect, 8.0, egui::Stroke::new(if selected { 2.0 } else { 1.0 }, AMBER), egui::StrokeKind::Inside);
     }
@@ -909,6 +1010,20 @@ impl eframe::App for App {
         if let Some(c) = self.closing.as_mut() {
             if c.close_tick(ui) {
                 self.closing = None;
+            }
+        }
+        if self.player.is_some() {
+            if self.progress_saved.elapsed() >= std::time::Duration::from_secs(5) {
+                self.record_progress();
+            }
+            if self.playlist.len() <= 1 {
+                if let Some(it) = self.player_item.clone() {
+                    // Started from "Continue watching": the folder listing arrives a moment later.
+                    let k = self.player_path.last().map(|p| p.0.clone()).unwrap_or_default();
+                    if self.cache.contains_key(&k) {
+                        self.build_playlist_from(&k, &it);
+                    }
+                }
             }
         }
         if let Some(p) = self.player.as_mut() {
