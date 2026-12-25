@@ -253,6 +253,20 @@ impl Player {
         // Copy-back decoding works with Foyer's plain OpenGL context; zero-copy d3d11va needs ANGLE.
         api.option(h, "hwdec", "auto-copy-safe");
         api.option(h, "force-media-title", title);
+        // A window size change (full screen in or out) makes mpv rebuild its scaling shaders. The default
+        // high-quality scalers make that take seconds on some GPUs, so use the cheap ones.
+        for (k, v) in [
+            ("scale", "bilinear"),
+            ("dscale", "bilinear"),
+            ("cscale", "bilinear"),
+            ("dither-depth", "no"),
+            ("correct-downscaling", "no"),
+            ("deband", "no"),
+            ("sigmoid-upscaling", "no"),
+            ("blend-subtitles", "no"),
+        ] {
+            api.option(h, k, v);
+        }
         if let Err(e) = api.initialize(h) {
             api.destroy(h);
             return Err(e);
