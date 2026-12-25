@@ -41,6 +41,7 @@ class Vm(app: Application) : AndroidViewModel(app) {
     var showDownloads by mutableStateOf(false)
     var plan by mutableStateOf<DlPlan?>(null)
     var planTitle by mutableStateOf("")
+    private var planFolder = ""
     var deleteAsk by mutableStateOf<List<Dl>>(emptyList())
     var askSignOut by mutableStateOf(false)
     var wifiOnly by mutableStateOf(prefs.getBoolean(PREF_DL_WIFI_ONLY, true))
@@ -183,10 +184,11 @@ class Vm(app: Application) : AndroidViewModel(app) {
         if (builtIn) playBuiltIn(item) else playExternal(item)
     }
 
-    fun playBuiltIn(item: Item) {
+    /** [folder] lets the player offer the next episode. */
+    fun playBuiltIn(item: Item, folder: String = currentFolder()) {
         val ctx = getApplication<Application>()
         try {
-            ctx.startActivity(PlayerActivity.intent(ctx, item).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            ctx.startActivity(PlayerActivity.intent(ctx, item, folder).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             note = "Opening ${item.name}"
         } catch (e: Exception) {
             playExternal(item)
@@ -218,8 +220,9 @@ class Vm(app: Application) : AndroidViewModel(app) {
     // ---- Downloads ----
 
     /** Shows what downloading [item] takes before anything starts. */
-    fun askDownload(item: Item) {
+    fun askDownload(item: Item, folder: String = currentFolder()) {
         planTitle = item.name
+        planFolder = folder
         plan = Downloads.plan(listOf(item))
     }
 
@@ -230,6 +233,7 @@ class Vm(app: Application) : AndroidViewModel(app) {
             try {
                 val kids = Drive.children(Auth.token(), folder.id)
                 planTitle = folder.name
+                planFolder = folder.id
                 plan = Downloads.plan(kids)
                 note = ""
             } catch (e: Exception) {
@@ -241,7 +245,7 @@ class Vm(app: Application) : AndroidViewModel(app) {
     fun confirmDownload(items: List<Item>) {
         plan = null
         if (items.isEmpty()) return
-        Downloads.enqueue(getApplication(), items)
+        Downloads.enqueue(getApplication(), items, planFolder)
         note = if (items.size == 1) "Downloading ${items[0].name}" else "Downloading ${items.size} videos"
     }
 
@@ -261,5 +265,8 @@ class Vm(app: Application) : AndroidViewModel(app) {
         prefs.edit().putString(PREF_DL_AFTER, a.key).apply()
     }
 
-    fun playDownload(d: Dl) = playBuiltIn(Item(d.id, d.name, "video/*", d.size, ""))
+    fun playDownload(d: Dl) = playBuiltIn(Item(d.id, d.name, "video/*", d.size, ""), d.folder)
+
+    /** The folder being browsed, or "" at home. */
+    fun currentFolder(): String = path.lastOrNull()?.first.orEmpty()
 }

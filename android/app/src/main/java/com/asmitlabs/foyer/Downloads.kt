@@ -51,10 +51,12 @@ data class Dl(
     val error: String = "",
     val watched: Boolean = false,
     val added: Long = System.currentTimeMillis(),
+    /** The Drive folder it came from, so the next episode can be found offline. */
+    val folder: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id).put("name", name).put("size", size).put("owner", owner).put("status", status.name)
-        .put("bytes", bytes).put("error", error).put("watched", watched).put("added", added)
+        .put("bytes", bytes).put("error", error).put("watched", watched).put("added", added).put("folder", folder)
 
     companion object {
         fun fromJson(o: JSONObject): Dl? = runCatching {
@@ -68,6 +70,7 @@ data class Dl(
                 error = o.optString("error"),
                 watched = o.optBoolean("watched", false),
                 added = o.optLong("added", 0),
+                folder = o.optString("folder"),
             )
         }.getOrNull()
     }
@@ -205,11 +208,11 @@ object Downloads {
 
     // ---- Changing ----
 
-    fun enqueue(ctx: Context, items: List<Item>) {
+    fun enqueue(ctx: Context, items: List<Item>, folder: String = "") {
         synchronized(lock) {
             for (it in items) {
                 val old = entries.indexOfFirst { e -> e.id == it.id }
-                val d = Dl(it.id, it.name, it.size, Auth.email, DlStatus.Queued)
+                val d = Dl(it.id, it.name, it.size, Auth.email, DlStatus.Queued, folder = folder)
                 if (old >= 0) {
                     if (entries[old].status != DlStatus.Failed) continue
                     entries[old] = d.copy(bytes = entries[old].bytes)

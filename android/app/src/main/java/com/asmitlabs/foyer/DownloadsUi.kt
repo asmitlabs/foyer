@@ -118,7 +118,7 @@ private fun DownloadRow(vm: Vm, d: Dl) {
             when {
                 missing -> TextButton(onClick = {
                     Downloads.delete(d.id)
-                    vm.askDownload(Item(d.id, d.name, "video/*", d.size, ""))
+                    vm.askDownload(Item(d.id, d.name, "video/*", d.size, ""), d.folder)
                 }) { Text("Download again", color = Amber) }
                 d.status == DlStatus.Done -> {
                     TextButton(onClick = { vm.playDownload(d) }) { Text("Play", color = Amber) }

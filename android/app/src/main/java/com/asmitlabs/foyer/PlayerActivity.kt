@@ -74,10 +74,12 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
 import dev.jdtech.mpv.MPVLib
 import dev.jdtech.mpv.MPVLib.MpvEvent
 import dev.jdtech.mpv.MPVLib.MpvFormat
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** Observable state shown by the player controls. Only written on the main thread. */
 class PlayerState {
@@ -94,6 +96,11 @@ class PlayerState {
     /** Size text when the player is asking whether to delete a finished download, else empty. */
     var askDelete by mutableStateOf("")
     var hdr by mutableStateOf(HdrKind.Sdr)
+    /** The next episode's name while the end-of-episode countdown runs, else empty. */
+    var upNext by mutableStateOf("")
+    var upNextIn by mutableStateOf(0)
+    /** Size text when the countdown also offers to delete the finished download. */
+    var upNextDelete by mutableStateOf("")
     /** Rows for the Info panel, filled when it opens. */
     var info by mutableStateOf<List<Pair<String, String>>>(emptyList())
 }
@@ -128,6 +135,22 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
     private var reachedEnd = false
     private var asked = false
     private var deleteOnClose = false
+
+    // Next episode: the folder's videos, loaded once in the background.
+    private var folder = ""
+    private var siblings: List<Item>? = null
+    private var next: Item? = null
+    private val countdown = object : Runnable {
+        override fun run() {
+            if (destroyed || state.upNext.isEmpty()) return
+            if (state.upNextIn <= 1) {
+                next?.let { playNext(it) }
+            } else {
+                state.upNextIn -= 1
+                main.postDelayed(this, 1000)
+            }
+        }
+    }
 
     private val prefs by lazy { getSharedPreferences("foyer", Context.MODE_PRIVATE) }
     private val pipSupported by lazy { packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE) }
@@ -164,6 +187,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         val it = Item(id, name, "video/*", intent.getLongExtra(EXTRA_SIZE, -1L), "")
         item = it
         state.title = name
+        folder = intent.getStringExtra(EXTRA_FOLDER).orEmpty()
         state.subScale = cleanSubScale(prefs.getFloat(PREF_SUB_SCALE, 1f))
         Auth.init(this)
         Downloads.init(this)
@@ -219,6 +243,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
             if (!info.isInPictureInPictureMode && lifecycle.currentState == Lifecycle.State.CREATED) finish()
         }
         updatePip()
+        loadSiblings()
 
         setContent {
             FoyerTheme {
@@ -236,6 +261,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                     onPip = { enterPip() },
                     onAnswerDelete = { delete -> answerDelete(delete) },
                     onInfo = { state.info = mediaInfo() },
+                    onUpNext = { choice -> answerUpNext(choice) },
                     onExternal = { openExternalAndFinish() },
                     onClose = { finish() },
                     activity = this,
@@ -301,7 +327,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
 
     private fun startPlayback(m: MPVLib) {
         requestAudioFocus()
-        if (prefs.getBoolean(PREF_BACKGROUND, true)) backgroundService = PlaybackService.start(this)
+        if (!backgroundService && prefs.getBoolean(PREF_BACKGROUND, true)) backgroundService = PlaybackService.start(this)
         val saved = prefs.getLong(resumeKey(item!!.id), 0L).toDouble()
         val start = resumeStart(saved, 0.0)
         startPos = start ?: 0.0
@@ -375,6 +401,90 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
             deleteOnClose = true
             finish()
         }
+    }
+
+    // ---- Next episode ----
+
+    /** The folder's videos: from Drive when online, otherwise the downloads saved from that folder. */
+    private fun loadSiblings() {
+        if (folder.isEmpty() || folder == "home") return
+        lifecycleScope.launch {
+            siblings = try {
+                Drive.children(Auth.token(), folder)
+            } catch (e: Exception) {
+                Downloads.mine().filter { it.folder == folder && it.status == DlStatus.Done && Downloads.localFile(it.id) != null }
+                    .map { Item(it.id, it.name, "video/*", it.size, "") }
+            }
+        }
+    }
+
+    /** Only series get the countdown: a folder of films shouldn't roll into the next film. */
+    private fun isEpisode(name: String) = episodeNumber(name) != null || MetaTools.guess(name, true).episode
+
+    private fun offerNext() {
+        val cur = item ?: return
+        if (state.upNext.isNotEmpty() || !isEpisode(cur.name)) return
+        val n = nextEpisode(cur.id, siblings ?: return) ?: return
+        next = n
+        state.upNext = n.name
+        state.upNextIn = UP_NEXT_SECONDS
+        // "Ask me" about deleting the download becomes a button on the countdown instead of a second prompt.
+        state.upNextDelete = state.askDelete
+        state.askDelete = ""
+        main.removeCallbacks(countdown)
+        main.postDelayed(countdown, 1000)
+    }
+
+    /** 0 cancels the countdown, 1 plays the next episode now, 2 deletes this download and plays the next. */
+    private fun answerUpNext(choice: Int) {
+        main.removeCallbacks(countdown)
+        val n = next
+        when (choice) {
+            1 -> n?.let { playNext(it) }
+            2 -> {
+                deleteOnClose = true
+                n?.let { playNext(it) }
+            }
+            else -> {
+                state.upNext = ""
+                state.askDelete = state.upNextDelete
+                state.upNextDelete = ""
+            }
+        }
+    }
+
+    /** Switches to [n] in this same player, so PiP, background play and the notification carry on. */
+    private fun playNext(n: Item) {
+        main.removeCallbacks(countdown)
+        val m = live() ?: return
+        saveResume()
+        runCatching { afterWatchCleanup() }
+        val l = Downloads.localFile(n.id)
+        val u = l?.absolutePath ?: runCatching { ProxyHost.urlFor(this, n, keepAlive = false) }.getOrNull()
+        state.upNext = ""
+        state.upNextDelete = ""
+        state.askDelete = ""
+        if (u == null) {
+            state.error = "Couldn't open the next episode. Check your connection."
+            return
+        }
+        item = n
+        local = l
+        url = u
+        next = null
+        played = 0.0
+        reachedEnd = false
+        asked = false
+        deleteOnClose = false
+        state.title = n.name
+        state.tracks = emptyList()
+        state.hdr = HdrKind.Sdr
+        state.pos = 0.0
+        state.duration = 0.0
+        state.buffering = true
+        state.error = ""
+        startPlayback(m)
+        PlaybackBridge.changed()
     }
 
     /** Runs after mpv has let go of the file. */
@@ -534,6 +644,7 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
                 "eof-reached" -> if (value) {
                     reachedEnd = true
                     finishedDownload()
+                    offerNext()
                 }
             }
         }
@@ -709,13 +820,16 @@ class PlayerActivity : ComponentActivity(), MPVLib.EventObserver {
         const val EXTRA_ID = "id"
         const val EXTRA_NAME = "name"
         const val EXTRA_SIZE = "size"
+        const val EXTRA_FOLDER = "folder"
+        private const val UP_NEXT_SECONDS = 10
         private const val ACTION_PIP_TOGGLE = "com.asmitlabs.foyer.PIP_TOGGLE"
 
-        fun intent(ctx: Context, item: Item): Intent =
+        fun intent(ctx: Context, item: Item, folder: String = ""): Intent =
             Intent(ctx, PlayerActivity::class.java)
                 .putExtra(EXTRA_ID, item.id)
                 .putExtra(EXTRA_NAME, item.name)
                 .putExtra(EXTRA_SIZE, item.size)
+                .putExtra(EXTRA_FOLDER, folder)
     }
 }
 
@@ -740,6 +854,7 @@ private fun PlayerScreen(
     onPip: () -> Unit,
     onAnswerDelete: (Boolean) -> Unit,
     onInfo: () -> Unit,
+    onUpNext: (Int) -> Unit,
     onExternal: () -> Unit,
     onClose: () -> Unit,
     activity: ComponentActivity,
@@ -927,6 +1042,23 @@ private fun PlayerScreen(
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(formatTime(if (drag >= 0f) drag.toDouble() else state.pos), color = Paper, fontSize = 12.sp)
                     Text(formatTime(dur), color = Muted, fontSize = 12.sp)
+                }
+            }
+        }
+
+        if (state.upNext.isNotEmpty() && !locked && !state.inPip && state.error.isEmpty()) {
+            Column(
+                Modifier.align(Alignment.BottomEnd).padding(24.dp).widthIn(max = 360.dp).clip(RoundedCornerShape(14.dp)).background(PanelC).padding(16.dp),
+            ) {
+                Text("Next episode in ${state.upNextIn} s", color = Muted, fontSize = 12.sp)
+                Text(state.upNext, color = Paper, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Button(onClick = { onUpNext(1) }, colors = ButtonDefaults.buttonColors(containerColor = Amber, contentColor = Ink)) { Text("Play now") }
+                    TextButton(onClick = { onUpNext(0) }) { Text("Cancel", color = Muted) }
+                }
+                if (state.upNextDelete.isNotEmpty()) {
+                    TextButton(onClick = { onUpNext(2) }) { Text("Delete this download (${state.upNextDelete}) and play next", color = Amber) }
                 }
             }
         }
