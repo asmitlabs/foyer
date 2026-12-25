@@ -61,14 +61,14 @@ fun DownloadsScreen(vm: Vm) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Download over Wi-Fi only", fontSize = 14.sp, modifier = Modifier.weight(1f))
             Switch(
-                checked = vm.wifiOnly, onCheckedChange = { vm.setWifiOnly(it) },
+                checked = vm.wifiOnly, onCheckedChange = { vm.useWifiOnly(it) },
                 colors = SwitchDefaults.colors(checkedThumbColor = Ink, checkedTrackColor = Amber),
             )
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("After watching", fontSize = 14.sp, modifier = Modifier.weight(1f))
             AfterWatch.entries.forEach { a ->
-                TextButton(onClick = { vm.setAfterWatch(a) }) {
+                TextButton(onClick = { vm.useAfterWatch(a) }) {
                     Text(a.label, color = if (vm.afterWatch == a) Amber else Muted, fontWeight = if (vm.afterWatch == a) FontWeight.Bold else FontWeight.Normal)
                 }
             }

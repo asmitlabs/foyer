@@ -250,13 +250,13 @@ class Vm(app: Application) : AndroidViewModel(app) {
         deleteAsk = emptyList()
     }
 
-    fun setWifiOnly(on: Boolean) {
+    fun useWifiOnly(on: Boolean) {
         wifiOnly = on
         prefs.edit().putBoolean(PREF_DL_WIFI_ONLY, on).apply()
         Downloads.resumeQueue(getApplication())
     }
 
-    fun setAfterWatch(a: AfterWatch) {
+    fun useAfterWatch(a: AfterWatch) {
         afterWatch = a
         prefs.edit().putString(PREF_DL_AFTER, a.key).apply()
     }
